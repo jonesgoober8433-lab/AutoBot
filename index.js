@@ -509,6 +509,13 @@ async function getActiveBetDoc() {
 }
 
 // 伺服器暱稱的固定格式：綽號[等級_職業]，上限 32 字是 Discord 的硬限制
+// 賭局結算租約：結算進行中（settlingAt 在 90 秒內）就不收下注與抖內。
+// 租約會過期，所以機器人在結算途中當掉也不會永遠卡死。
+const BET_SETTLE_LEASE_MS = 90000;
+function betIsSettling(bet, nowMs = Date.now()) {
+  return !!bet?.settlingAt && nowMs - bet.settlingAt < BET_SETTLE_LEASE_MS;
+}
+
 function rosterNickname(profile) {
   const nick = String(profile?.nickname || '').trim();
   const lv = String(profile?.mainLevel || '').trim();
@@ -1024,9 +1031,19 @@ client.once(Events.ClientReady, async () => {
     if (!db) return;
     try {
       const now = Date.now();
-      const partiesSnap = await db.collection('party_trainings').get();
+      // 只讀「已經開打、或 31 分鐘內要開打」的團，不再每分鐘讀整個集合
+      // （每天 1440 次 × 團數，約 35 個團就會用完 Firestore 免費額度）。
+      // 開打超過 48 小時的團也在這個範圍內，所以自動刪除照常運作。
+      const partyDocs = (await db.collection('party_trainings')
+        .where('startTimestamp', '<=', now + 31 * 60000).get()).docs;
+      // 舊資料沒有 startTimestamp 欄位，範圍查詢撈不到，每小時整點另外掃一次補上
+      if (new Date(now).getUTCMinutes() === 0) {
+        const have = new Set(partyDocs.map(d => d.id));
+        const all = await db.collection('party_trainings').get();
+        all.docs.forEach(d => { if (!have.has(d.id) && !d.data().startTimestamp) partyDocs.push(d); });
+      }
 
-      for (const doc of partiesSnap.docs) {
+      for (const doc of partyDocs) {
         const p = doc.data();
         const startTs = p.startTimestamp || parseStrictPartyTimestamp(p.date, p.startTime);
         if (!startTs) continue;
@@ -2194,11 +2211,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const members = pData.members || [];
         if (!members.length) return interaction.editReply('💡 這團目前還沒有人報名。');
 
-        const options = members.slice(0, 25).map((m, i) =>
+        // value 用「userId::角色名」而不是陣列位置：選單開著的時候有人報名或退出，位置會變，會踢到錯的人
+        const options = members.slice(0, 25).map((m) =>
           new StringSelectMenuOptionBuilder()
             .setLabel(`${m.ign} (${m.job} Lv.${m.level})`.substring(0, 100))
-            .setDescription(Object.keys(m.buffs || {}).length ? 'Buff：' + Object.keys(m.buffs).join('、') : '未提供 Buff')
-            .setValue(`${i}`)
+            .setDescription((Object.keys(m.buffs || {}).length ? 'Buff：' + Object.keys(m.buffs).join('、') : '未提供 Buff').substring(0, 100))
+            .setValue(`${m.userId}::${m.ign}`.substring(0, 100))
         );
         const row = new ActionRowBuilder().addComponents(
           new StringSelectMenuBuilder().setCustomId(`party_kick_sel_${pId}`)
@@ -2223,22 +2241,34 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const pId = rest.slice(0, cut);
         const idx = parseInt(rest.slice(cut + 1));
         const buffName = STANDARD_PARTY_BUFFS[idx];
+        // 先 deferUpdate：後面要讀寫資料庫又要重繪頻道面板，可能超過 3 秒，
+        // 超過會變成「Unknown interaction」，資料寫了但畫面沒更新，使用者以為沒成功又重按一次。
+        await interaction.deferUpdate();
+        if (!buffName) return interaction.editReply({ content: '❌ 選項無效。', components: [] });
         const ref = db.collection('party_trainings').doc(pId);
-        const doc = await ref.get();
-        if (!doc.exists || !buffName) {
-          return interaction.update({ content: '❌ 揪團不存在或選項無效。', components: [] });
+        let live;
+        try {
+          // transaction：連點兩個 Buff 時第二次會讀到第一次的結果，不會互相蓋掉
+          live = await db.runTransaction(async (tx) => {
+            const snap = await tx.get(ref);
+            if (!snap.exists) throw new Error('GONE');
+            const cur = snap.data();
+            if (!isPartyLeader(cur, interaction)) throw new Error('NOT_LEADER');
+            const set = new Set(cur.reqBuffs || []);
+            if (set.has(buffName)) set.delete(buffName); else set.add(buffName);
+            // 依標準清單順序存回，顯示才不會亂跳
+            const reqBuffs = STANDARD_PARTY_BUFFS.filter(b => set.has(b));
+            tx.update(ref, { reqBuffs });
+            return { ...cur, reqBuffs };
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply({ content: '❌ 揪團不存在。', components: [] });
+          if (e.message === 'NOT_LEADER') return interaction.followUp({ content: '❌ 只有隊長或管理員可以設定需求 Buff！', flags: MessageFlags.Ephemeral });
+          console.error('設定需求 Buff 失敗:', e);
+          return interaction.followUp({ content: '❌ 設定失敗，請再按一次。', flags: MessageFlags.Ephemeral });
         }
-        const pData = doc.data();
-        if (!isPartyLeader(pData, interaction)) {
-          return interaction.reply({ content: '❌ 只有隊長或管理員可以設定需求 Buff！', flags: MessageFlags.Ephemeral });
-        }
-        const set = new Set(pData.reqBuffs || []);
-        if (set.has(buffName)) set.delete(buffName); else set.add(buffName);
-        // 依標準清單順序存回，顯示才不會亂跳
-        const reqBuffs = STANDARD_PARTY_BUFFS.filter(b => set.has(b));
-        await ref.update({ reqBuffs });
-        await refreshPartyMessage(pId, { ...pData, reqBuffs }, (pData.members || []).length >= pData.maxCount, interaction);
-        return await interaction.update(buildReqBuffPanel(pId, reqBuffs));
+        await refreshPartyMessage(pId, live, (live.members || []).length >= live.maxCount, interaction);
+        return await interaction.editReply(buildReqBuffPanel(pId, live.reqBuffs));
       }
 
       if (customId.startsWith('party_req_buff_')) {
@@ -2801,8 +2831,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
           && !isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
           return await interaction.followUp({ content: '❌ 只有開表的人、墊付人或收款人可以決定。', flags: MessageFlags.Ephemeral });
         }
-        await ref.update({ isClosed: true, settled: true, shareProfit: share });
-        return await rotPostSettlement(interaction, rotId, { ...rot, isClosed: true, settled: true }, share);
+        // 兩顆按鈕只能有一個生效：transaction 確認還沒結算才寫。
+        // 以前可以先按「自己留」再按「分給大家」，公開貼出兩份互相矛盾的結算。
+        let live;
+        try {
+          live = await rotClaimSettle(ref, { isClosed: true, settled: true, shareProfit: share });
+        } catch (e) {
+          if (e.message === 'SETTLED') return await interaction.followUp({ content: '💡 這張表已經結算過了，沒有重複結算。', flags: MessageFlags.Ephemeral });
+          if (e.message === 'GONE') return await interaction.followUp({ content: '❌ 這張排班表已經不存在了。', flags: MessageFlags.Ephemeral });
+          console.error('結算寫入失敗:', e);
+          return await interaction.followUp({ content: '❌ 結算沒有成功，這次沒有更動任何內容，請再按一次。', flags: MessageFlags.Ephemeral });
+        }
+        return await rotPostSettlement(interaction, rotId, { ...live, isClosed: true, settled: true, shareProfit: share }, share);
       }
 
       if (customId.startsWith('rot_refresh_') || customId.startsWith('rot_close_')) {
@@ -3764,36 +3804,42 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const pId = rest.slice(0, cut);
         const uid = rest.slice(cut + 1);
 
-        const ref = db.collection('party_trainings').doc(pId);
-        const doc = await ref.get();
-        if (!doc.exists) return interaction.editReply({ content: '❌ 揪團不存在。', components: [] });
-        const pData = doc.data();
-        if (!isPartyLeader(pData, interaction)) {
-          return interaction.editReply({ content: '❌ 只有隊長或管理員可以直接加人！', components: [] });
-        }
-        if (pData.isClosed) return interaction.editReply({ content: '🔒 此揪團已關閉招募！', components: [] });
-
-        const prof = await fetchUserDocSafe(uid);
-        const chars = listCharacters(prof);
-        const members = pData.members || [];
+        // 名冊先讀（慢），再進 transaction 改成員，transaction 內只做快的事
+        const profRes = await fetchProfile(uid);
+        if (!profRes.ok) return interaction.editReply({ content: DB_SLOW_MSG, components: [] });
+        const chars = listCharacters(profRes.data);
         const added = [], dup = [];
         let full = false;
 
-        for (const val of interaction.values) {
-          const c = val === 'main'
-            ? chars.find(x => x.isMain)
-            : chars.find(x => !x.isMain && String(x.idx) === val.replace('sub_', ''));
-          if (!c) continue;
-          if (members.some(m => m.userId === uid && (m.ign || '').toLowerCase() === c.ign.toLowerCase())) {
-            dup.push(c.ign); continue;
-          }
-          if (members.length >= pData.maxCount) { full = true; break; }
-          members.push({ userId: uid, ign: c.ign, job: c.job, level: c.level, buffs: {} });
-          added.push(c);
+        let tr;
+        try {
+          tr = await mutatePartyMembers(pId, (members, live) => {
+            if (!isPartyLeader(live, interaction)) throw new Error('NOT_LEADER');
+            if (live.isClosed) throw new Error('CLOSED');
+            added.length = 0; dup.length = 0; full = false;     // transaction 可能重跑，結果要重算
+            for (const val of interaction.values) {
+              const c = val === 'main'
+                ? chars.find(x => x.isMain)
+                : chars.find(x => !x.isMain && String(x.idx) === val.replace('sub_', ''));
+              if (!c) continue;
+              if (members.some(m => m.userId === uid && (m.ign || '').toLowerCase() === c.ign.toLowerCase())) {
+                dup.push(c.ign); continue;
+              }
+              if (members.length >= live.maxCount) { full = true; break; }
+              members.push({ userId: uid, ign: c.ign, job: c.job, level: c.level, buffs: {} });
+              added.push(c);
+            }
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply({ content: '❌ 揪團不存在。', components: [] });
+          if (e.message === 'NOT_LEADER') return interaction.editReply({ content: '❌ 只有隊長或管理員可以直接加人！', components: [] });
+          if (e.message === 'CLOSED') return interaction.editReply({ content: '🔒 此揪團已關閉招募！', components: [] });
+          console.error('隊長加人失敗:', e);
+          return interaction.editReply({ content: '❌ 加人失敗，這次沒有更動任何隊員，請再試一次。', components: [] });
         }
-
-        await ref.update({ members });
-        await refreshPartyMessage(pId, { ...pData, members }, members.length >= pData.maxCount, interaction);
+        const pData = tr.live;
+        const members = pData.members;
+        await refreshPartyMessage(pId, pData, members.length >= pData.maxCount, interaction);
 
         if (added.length) {
           const u = await client.users.fetch(uid).catch(() => null);
@@ -3816,19 +3862,28 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (customId.startsWith('party_kick_sel_')) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const pId = customId.replace('party_kick_sel_', '');
-        const ref = db.collection('party_trainings').doc(pId);
-        const doc = await ref.get();
-        if (!doc.exists) return interaction.editReply('❌ 揪團不存在。');
-        const pData = doc.data();
-        if (!isPartyLeader(pData, interaction)) return interaction.editReply('❌ 只有隊長或管理員可以踢人！');
-
-        const members = pData.members || [];
-        const idxs = interaction.values.map(v => parseInt(v)).filter(n => !isNaN(n)).sort((a, b) => b - a);
         const removed = [];
-        idxs.forEach(i => { if (members[i]) removed.push(members.splice(i, 1)[0]); });
-
-        await ref.update({ members });
-        await refreshPartyMessage(pId, { ...pData, members }, members.length >= pData.maxCount, interaction);
+        let tr;
+        try {
+          tr = await mutatePartyMembers(pId, (members, live) => {
+            if (!isPartyLeader(live, interaction)) throw new Error('NOT_LEADER');
+            removed.length = 0;                                  // transaction 可能重跑
+            for (const v of interaction.values) {
+              const sep = v.indexOf('::');
+              if (sep < 0) continue;
+              const uid = v.slice(0, sep), ign = v.slice(sep + 2).toLowerCase();
+              const i = members.findIndex(m => m.userId === uid && (m.ign || '').toLowerCase().substring(0, 100) === ign.substring(0, 100));
+              if (i >= 0) removed.push(members.splice(i, 1)[0]);
+            }
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply('❌ 揪團不存在。');
+          if (e.message === 'NOT_LEADER') return interaction.editReply('❌ 只有隊長或管理員可以踢人！');
+          console.error('踢人失敗:', e);
+          return interaction.editReply('❌ 移除失敗，這次沒有更動任何隊員，請再試一次。');
+        }
+        const pData = tr.live;
+        await refreshPartyMessage(pId, pData, pData.members.length >= pData.maxCount, interaction);
 
         for (const r of removed) {
           if (!r.userId || r.userId === interaction.user.id) continue;
@@ -3848,20 +3903,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const parts = interaction.values[0].split('_');
         const pId = parts[1];
         const charIgn = parts.slice(2).join('_');
-        const doc = await db.collection('party_trainings').doc(pId).get();
-        if (!doc.exists) return interaction.editReply('❌ 揪團不存在。');
-        const pData = doc.data();
-
-        pData.members = (pData.members || []).filter(m => !(m.userId === interaction.user.id && m.ign.toLowerCase() === charIgn.toLowerCase()));
-        await db.collection('party_trainings').doc(pId).update({ members: pData.members });
-
-        if (pData.channelId && pData.messageId) {
-          const ch = await client.channels.fetch(pData.channelId).catch(() => null);
-          if (ch) {
-            const m = await ch.messages.fetch(pData.messageId).catch(() => null);
-            if (m) await m.edit({ embeds: [createPartyEmbed(pData)], components: createPartyComponents(pId, pData.isClosed, false) }).catch(() => {});
-          }
+        let tr;
+        try {
+          tr = await mutatePartyMembers(pId, (members) => {
+            const keep = members.filter(m => !(m.userId === interaction.user.id && (m.ign || '').toLowerCase() === charIgn.toLowerCase()));
+            members.length = 0; members.push(...keep);
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply('❌ 揪團不存在。');
+          console.error('退出揪團失敗:', e);
+          return interaction.editReply('❌ 退出失敗，請再試一次。');
         }
+        const pData = tr.live;
+        await refreshPartyMessage(pId, pData, pData.members.length >= pData.maxCount, interaction);
         return await interaction.editReply(`✅ 成功將角色【**${charIgn}**】從隊伍中退出！`);
       }
 
@@ -3869,18 +3923,34 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (customId.startsWith('settle_fin_')) {
         await interaction.deferReply();
         const bId = customId.replace('settle_fin_', '');
+        const betRef = db.collection('active_bets').doc(bId);
+        let claimed = false;     // 這次有沒有搶到「結算權」；搶到了才負責在失敗時放掉
         try {
           const winIdx = parseInt(interaction.values[0]);
-          const doc = await db.collection('active_bets').doc(bId).get();
-          if (!doc.exists) return interaction.editReply('❌ 賭局已失效。');
-          const d = doc.data();
 
-          // 重複結算會再派彩一次。按鈕可能被按兩下，或上一次貼報告失敗後重按。
-          if (d.isSettled) {
-            return interaction.editReply('💡 這局已經結算過了，不會重複派彩。要看帳請按面板上的「📋 下注明細」。');
-          }
-          if (!Number.isFinite(winIdx) || !d.options?.[winIdx]) {
-            return interaction.editReply('❌ 這個選項已經不存在了，請重新按「⚖️ 結算」。');
+          // 重複結算會再派彩一次。按鈕可能被按兩下、兩個人同時按，或上一次貼報告失敗後重按。
+          // 以前是「先讀 isSettled → 貼報告 → 最後才寫 isSettled」，兩次點擊都能通過檢查，報告貼兩份。
+          // 現在先在 transaction 裡搶一個「結算中」的租約（settlingAt）：搶到的人才能貼，
+          // 另一個人會被擋下。租約同時讓下注與抖內暫停，不會有「錢下了但不在報告裡」的情況。
+          let d;
+          try {
+            d = await db.runTransaction(async (tx) => {
+              const snap = await tx.get(betRef);
+              if (!snap.exists) throw new Error('GONE');
+              const cur = snap.data();
+              if (cur.isSettled) throw new Error('SETTLED');
+              if (betIsSettling(cur)) throw new Error('SETTLING');
+              if (!Number.isFinite(winIdx) || !cur.options?.[winIdx]) throw new Error('BADOPT');
+              tx.update(betRef, { settlingAt: Date.now(), settlingBy: interaction.user.id });
+              return cur;
+            });
+            claimed = true;
+          } catch (e) {
+            if (e.message === 'GONE') return interaction.editReply('❌ 賭局已失效。');
+            if (e.message === 'SETTLED') return interaction.editReply('💡 這局已經結算過了，不會重複派彩。要看帳請按面板上的「📋 下注明細」。');
+            if (e.message === 'SETTLING') return interaction.editReply('⏳ 這局正在結算中（可能有人剛按過），請稍等幾秒看結果，不會重複派彩。');
+            if (e.message === 'BADOPT') return interaction.editReply('❌ 這個選項已經不存在了，請重新按「⚖️ 結算」。');
+            throw e;
           }
 
           let playerPool = 0;
@@ -3974,7 +4044,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
           // 反過來做的話，報告一出錯就變成「已結算但沒有結果」，面板按鈕也跟著消失，
           // 誰都沒辦法再結算一次 —— 那局就永遠卡在那裡。
           await interaction.editReply({ embeds: [embed] });
-          await db.collection('active_bets').doc(bId).update({ isSettled: true, winIdx, settledAt: Date.now() });
+          await betRef.update({
+            isSettled: true, winIdx, settledAt: Date.now(),
+            settlingAt: admin.firestore.FieldValue.delete(), settlingBy: admin.firestore.FieldValue.delete()
+          });
+          claimed = false;     // 已經正式標記完成，不用再放租約
 
           if (d.channelId && d.messageId) {
             const ch = await client.channels.fetch(d.channelId).catch(() => null);
@@ -3989,6 +4063,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         } catch (e) {
           console.error('賭局結算失敗:', e);
+          // 放掉結算租約，讓使用者可以直接再按一次「⚖️ 結算」，不用等租約過期
+          if (claimed) {
+            await betRef.update({
+              settlingAt: admin.firestore.FieldValue.delete(), settlingBy: admin.firestore.FieldValue.delete()
+            }).catch(() => {});
+          }
           return await interaction.editReply(
             '❌ 結算的時候出錯了，**這局還沒有被標記為已結算**，可以直接再按一次「⚖️ 結算」。\n'
             + `錯誤訊息：\`${String(e?.message || e).substring(0, 300)}\`\n`
@@ -4348,12 +4428,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (customId.startsWith('modal_party_member_buff_levels_')) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const pId = customId.replace('modal_party_member_buff_levels_', '');
-        const doc = await db.collection('party_trainings').doc(pId).get();
-        if (!doc.exists) return interaction.editReply('❌ 揪團不存在。');
-        const pData = doc.data();
-
         const targetIgn = userChoiceMap.get(`buff_charIgn_${interaction.user.id}`);
         const selectedBuffs = userChoiceMap.get(`temp_selected_buffs_${interaction.user.id}`) || [];
+        // 暫存不見（機器人剛重啟）時不能繼續：否則會把原本的 Buff 悄悄清成空的
+        if (!selectedBuffs.length) {
+          return interaction.editReply('⏳ 剛剛選的 Buff 暫存已失效（機器人可能剛重啟），您原本的設定沒有被改動。請重新按「設定我的 Buff」再選一次。');
+        }
         const levelInput = interaction.fields.getTextInputValue('input_buff_levels').trim();
 
         const buffObj = {};
@@ -4367,21 +4447,27 @@ client.on(Events.InteractionCreate, async (interaction) => {
           }
         });
 
-        const members = pData.members || [];
-        const memIdx = members.findIndex(m => m.userId === interaction.user.id && (!targetIgn || m.ign.toLowerCase() === targetIgn.toLowerCase()));
-
-        if (memIdx === -1) {
-          return interaction.editReply('❌ 找不到您的報名角色紀錄，請先重新報名加入！');
+        let tr;
+        let updatedIgn = '';
+        try {
+          tr = await mutatePartyMembers(pId, (members) => {
+            const memIdx = members.findIndex(m => m.userId === interaction.user.id && (!targetIgn || (m.ign || '').toLowerCase() === targetIgn.toLowerCase()));
+            if (memIdx === -1) throw new Error('NOT_IN');
+            members[memIdx].buffs = buffObj;
+            updatedIgn = members[memIdx].ign;
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply('❌ 揪團不存在。');
+          if (e.message === 'NOT_IN') return interaction.editReply('❌ 找不到您的報名角色紀錄，請先重新報名加入！');
+          console.error('設定 Buff 失敗:', e);
+          return interaction.editReply('❌ 設定失敗，請再試一次。');
         }
-
-        members[memIdx].buffs = buffObj;
-        await db.collection('party_trainings').doc(pId).update({ members });
-
-        await refreshPartyMessage(pId, { ...pData, members }, members.length >= pData.maxCount, interaction);
+        const pData = tr.live;
+        await refreshPartyMessage(pId, pData, pData.members.length >= pData.maxCount, interaction);
 
         userChoiceMap.delete(`temp_selected_buffs_${interaction.user.id}`);
         userChoiceMap.delete(`buff_charIgn_${interaction.user.id}`);
-        return await interaction.editReply(`✅ 已成功更新您的角色【**${members[memIdx].ign}**】隊伍 Buff 設定！`);
+        return await interaction.editReply(`✅ 已成功更新您的角色【**${updatedIgn}**】隊伍 Buff 設定！`);
       }
 
       // 8. 揪團自訂角色報名提交
@@ -4499,21 +4585,37 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const bId = customId.replace('modal_pity_donate_', '');
         const amt = parseMoneyStrict(interaction.fields.getTextInputValue('input_pity_amount'));
-        const doc = await db.collection('active_bets').doc(bId).get();
-        if (!doc.exists) return interaction.editReply('❌ 賭局不存在。');
-        const d = doc.data();
-
         if (amt === null || amt <= 0) return interaction.editReply('❌ 金額無效！請填數字，例如 `100w`、`500萬`、`1e`。');
         const prev = await fetchUserDocSafe(interaction.user.id);
         const ign = prev.nickname || prev.mainIgn || interaction.user.displayName;
 
-        // 只寫自己那一格（dot path），不要整塊 pityDonations 覆寫，
-        // 否則兩人同時抖內會吃掉一筆，但播報已經喊出去了。
-        d.pityDonations = d.pityDonations || {};
-        const newTotal = (d.pityDonations[interaction.user.id]?.amount || 0) + amt;
-        d.pityDonations[interaction.user.id] = { ign, amount: newTotal };
-        await db.collection('active_bets').doc(bId)
-          .update({ [`pityDonations.${interaction.user.id}`]: { ign, amount: newTotal } });
+        // transaction：累計金額與總額都用「現在的」資料算，同時抖內不會少算；
+        // 已結算或正在結算的賭局不收（以前結算後還能抖，公開播報「已登記」但永遠不會進報告）。
+        let d, newTotal;
+        try {
+          d = await db.runTransaction(async (tx) => {
+            const ref = db.collection('active_bets').doc(bId);
+            const snap = await tx.get(ref);
+            if (!snap.exists) throw new Error('GONE');
+            const cur = snap.data();
+            if (cur.isSettled) throw new Error('SETTLED');
+            if (betIsSettling(cur)) throw new Error('SETTLING');
+            const donations = cur.pityDonations || {};
+            newTotal = (donations[interaction.user.id]?.amount || 0) + amt;
+            if (newTotal > MONEY_MAX) throw new Error('TOO_BIG');
+            donations[interaction.user.id] = { ign, amount: newTotal };
+            // 只寫自己那一格（dot path），不整塊覆寫
+            tx.update(ref, { [`pityDonations.${interaction.user.id}`]: { ign, amount: newTotal } });
+            return { ...cur, pityDonations: donations };
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply('❌ 賭局不存在。');
+          if (e.message === 'SETTLED') return interaction.editReply('🛑 這局已經結算完畢，不能再抖內了。');
+          if (e.message === 'SETTLING') return interaction.editReply('⏳ 這局正在結算，這次沒有登記，請稍後再看結果。');
+          if (e.message === 'TOO_BIG') return interaction.editReply('❌ 累計金額太大了，請確認金額。');
+          console.error('同情抖內失敗:', e.message);
+          return interaction.editReply('⏳ 這次沒寫進去（可能同時有人在操作），請再按一次。');
+        }
 
         // 公開播報（原本是私密，改為公開讓大家看到善舉）
         if (d.channelId) {
@@ -4815,17 +4917,31 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const modeRaw = (interaction.fields.getTextInputValue('rot_split_mode') || '').trim();
         const splitMode = rotParseSplitMode(modeRaw, rot.splitMode || ROT_SPLIT_EVEN);
 
-        const merged = { ...rot, sellPrice, splitMode };
-        const net = (merged.buyPrice || 0) - sellPrice;
+        const net = (rot.buyPrice || 0) - sellPrice;
+
+        // 寫入一律走 rotClaimSettle：在 transaction 裡確認「還沒結算」才寫，
+        // 兩個人同時送出時只有一個會成功，另一個會被擋下，不會公開貼兩份結算。
+        const claim = async (patch) => {
+          try { return await rotClaimSettle(ref, patch); }
+          catch (e) {
+            if (e.message === 'SETTLED') { await interaction.editReply('💡 這張表已經結算過了（可能剛剛有人先按了），沒有重複結算。'); return null; }
+            if (e.message === 'GONE') { await interaction.editReply('❌ 這張排班表已經不存在了。'); return null; }
+            console.error('結算寫入失敗:', e);
+            await interaction.editReply('❌ 結算沒有成功，這次沒有更動任何內容，請再按一次結算。');
+            return null;
+          }
+        };
 
         // 賣得比買得貴 → 問開表者要不要把賺的分給大家。
         // 但「不分攤」本來就是賺賠都算墊付人的，再問一次只是多一步。
         if (net < 0 && splitMode === ROT_SPLIT_NONE) {
-          await ref.update({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: false });
-          return await rotPostSettlement(interaction, rotId, { ...merged, isClosed: true, settled: true }, false);
+          const live = await claim({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: false });
+          if (!live) return;
+          return await rotPostSettlement(interaction, rotId, { ...live, sellPrice, splitMode, isClosed: true, settled: true }, false);
         }
+        const merged = { ...rot, sellPrice, splitMode };
         if (net < 0) {
-          await ref.update({ sellPrice, splitMode });
+          if (!(await claim({ sellPrice, splitMode }))) return;
           const row = new ActionRowBuilder().addComponents(
             new ButtonBuilder().setCustomId(`rot_profit_share_${rotId}`).setLabel('💸 分給大家').setStyle(ButtonStyle.Success),
             new ButtonBuilder().setCustomId(`rot_profit_keep_${rotId}`).setLabel('🙅 我自己留').setStyle(ButtonStyle.Secondary)
@@ -4837,8 +4953,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           });
         }
 
-        await ref.update({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: true });
-        return await rotPostSettlement(interaction, rotId, { ...merged, isClosed: true, settled: true }, true);
+        const liveFinal = await claim({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: true });
+        if (!liveFinal) return;
+        return await rotPostSettlement(interaction, rotId, { ...liveFinal, sellPrice, splitMode, isClosed: true, settled: true }, true);
       }
 
       if (customId === 'modal_del_search_ign') {
@@ -5089,6 +5206,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             if (!snap.exists) throw new Error('GONE');
             const cur = snap.data();
             if (cur.isSettled) throw new Error('SETTLED');
+            if (betIsSettling(cur)) throw new Error('SETTLING');   // 結算進行中：這筆不會進報告，不能收
             if (Date.now() >= cur.deadline) throw new Error('EXPIRED');
             const opts = cur.options;
             if (!opts[optIdx]) throw new Error('BADOPT');
@@ -5102,6 +5220,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         } catch (e) {
           if (e.message === 'GONE') return interaction.editReply('❌ 賭局已失效。');
           if (e.message === 'SETTLED') return interaction.editReply('🛑 該賭局已結算完畢！');
+          if (e.message === 'SETTLING') return interaction.editReply('⏳ 這局正在結算，這筆下注沒有成立，請稍後看結果。');
           if (e.message === 'EXPIRED') return interaction.editReply('🛑 該賭局已截止下注！');
           if (e.message === 'BADOPT') return interaction.editReply('❌ 選項無效。');
           console.error('下注交易失敗:', e.message);
@@ -5230,6 +5349,23 @@ client.on(Events.InteractionCreate, async (interaction) => {
 // ==========================================
 
 // 解析使用者輸入的 Buff 字串 -> { 眼: '滿', 速: '20' }
+// 揪團成員的「讀 → 改 → 寫」一律走這裡，在 transaction 內拿「現在的」成員來改。
+// 以前各處自己 get() 再整份 update({ members })，開團報名瞬間會互相蓋掉。
+// mutate(members, live) 直接修改 members 陣列，可 throw 錯誤中止（不會寫入），回傳值原樣帶出。
+// 回傳 { live, out }：live 是改完後的整份揪團資料，可直接拿去重繪面板。
+async function mutatePartyMembers(pId, mutate) {
+  const ref = db.collection('party_trainings').doc(pId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('GONE');
+    const live = snap.data();
+    const members = (live.members || []).map(m => ({ ...m }));
+    const out = mutate(members, live);
+    tx.update(ref, { members });
+    return { live: { ...live, members }, out };
+  });
+}
+
 function parseBuffInput(rawBuffs) {
   const buffs = {};
   if (!rawBuffs) return buffs;
@@ -6719,6 +6855,20 @@ function buildRotationComponents(rotId, rot, nowMs = Date.now()) {
   ];
 
   return rows;
+}
+
+// 結算寫入：在 transaction 裡確認「還沒結算」才寫入 patch，回傳寫入前的最新資料。
+// 已結算 → throw SETTLED；表不存在 → throw GONE。
+// 目的：兩個人同時按結算（或雙擊）時，只有第一個會成功，不會公開貼兩份。
+async function rotClaimSettle(ref, patch) {
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new Error('GONE');
+    const live = snap.data();
+    if (live.settled) throw new Error('SETTLED');
+    tx.update(ref, patch);
+    return live;
+  });
 }
 
 // 公開貼出結算報告，並把排班面板一起更新成已結束

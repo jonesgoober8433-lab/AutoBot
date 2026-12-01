@@ -47,13 +47,6 @@ const ROLES = {
   }
 };
 
-const JOB_BUFFS = {
-  '黑騎士': ['🔥神聖之火', '🛡️力量消除'], '聖騎士': ['🛡️魔法消除'], '英雄': ['⚔️激勵'],
-  '箭神': ['🎯會心之眼'], '神射手': ['🎯會心之眼'], '主教': ['✨神聖祈禱', '👼天使祝福'],
-  '冰雷': ['🧠精神強化'], '火毒': ['🧠精神強化'], '鏢賊': ['⚡速', '🍀幸運術'],
-  '刀賊': ['⚡速'], '拳霸': ['🥊最終極速'], '槍神': []
-};
-
 // 隊伍 Buff 標準清單
 const STANDARD_PARTY_BUFFS = ['眼', '速', '火', '祈禱', '楓祝', '煙霧彈', '置換', '極速'];
 
@@ -2767,7 +2760,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const rot = await fetchRotFast(rotId);
         if (!rot) return await interaction.editReply('❌ 讀不到這張排班表，請按 🔄 即時更新後再試。');
         if (!rotCanProxy(rot, interaction)) {
-          return await interaction.editReply('❌ 只有開表的人、墊付人、收款人、管理員，或是這張表裡有排班的人才能幫別人登記。');
+          return await interaction.editReply('❌ 只有開表的人、墊付人、收款人或管理員才能幫別人登記。要登記自己，請按「✋ 我要接這段」；要當外援，請按「🆘 我來顧圖」。');
         }
         const rows = [new ActionRowBuilder().addComponents(
           new UserSelectMenuBuilder().setCustomId(`rot_proxy_user_${rotId}`)
@@ -2827,9 +2820,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const doc = await ref.get().catch(() => null);
         if (!doc?.exists) return await interaction.followUp({ content: '❌ 這張排班表已經不存在了。', flags: MessageFlags.Ephemeral });
         const rot = doc.data();
-        if (rot.creatorId !== interaction.user.id && !rotIsMoneyRole(rot, interaction.user.id)
-          && !isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
-          return await interaction.followUp({ content: '❌ 只有開表的人、墊付人或收款人可以決定。', flags: MessageFlags.Ephemeral });
+        // 權限跟「按結算」一致（rotCanSettle）。以前收尾者能填賣價、也先被寫進資料庫，
+        // 但按這顆按鈕被拒絕，流程卡死。
+        if (!rotCanSettle(rot, interaction)) {
+          return await interaction.followUp({ content: '❌ 只有開表的人、墊付人、收款人、管理員，或是收尾那一段的人可以決定。', flags: MessageFlags.Ephemeral });
         }
         // 兩顆按鈕只能有一個生效：transaction 確認還沒結算才寫。
         // 以前可以先按「自己留」再按「分給大家」，公開貼出兩份互相矛盾的結算。
@@ -2865,6 +2859,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await ref.update({ isClosed: true });
           rot = { ...rot, isClosed: true };
         }
+        // 「🔄 即時更新」讀的是資料庫最新資料，一定要寫回快取，
+        // 不然錯誤訊息叫人按它之後再試，結果快取還是舊的，按了等於沒按
+        cacheRot(rotId, rot);
 
         await interaction.editReply({
           embeds: [buildRotationEmbed(rot)],
@@ -3523,9 +3520,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
         try {
           res = await rotDropSlots(ref, idxs, interaction.user.id, canForce);
         } catch (e) {
-          if (e.message !== 'GONE') console.error('退班交易失敗:', e.message);
+          if (e.message !== 'GONE' && e.message !== 'CLOSED') console.error('退班交易失敗:', e.message);
           return await interaction.editReply({
-            content: e.message === 'GONE' ? '❌ 這張排班表已經不存在了。' : '⏳ 這次沒寫進去，請再試一次。',
+            content: e.message === 'GONE' ? '❌ 這張排班表已經不存在了。'
+              : e.message === 'CLOSED' ? '🚪 這張排班表已經結束或結算了，不能再退班。'
+              : '⏳ 這次沒寫進去，請再試一次。',
             components: []
           });
         }
@@ -3554,132 +3553,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         if (res.skipped.length) note += '\n' + rotSkipReport(rot, res.skipped);
         return await interaction.editReply({ content: note.slice(0, 1900), components: [] });
-      }
-
-      // 熱門地圖排隊：取消自己的時段
-      if (customId.startsWith('rot_drop_')) {
-        await interaction.deferUpdate();
-        const rotId = customId.replace('rot_drop_', '');
-        const ref = db.collection('map_rotations').doc(rotId);
-        const doc = await ref.get().catch(() => null);
-        if (!doc?.exists) {
-          return await interaction.followUp({ content: '❌ 這張排班表已經不存在了。', flags: MessageFlags.Ephemeral });
-        }
-        const rot = doc.data();
-        const idxs = rotParseIdxList(interaction.values, rot);
-        if (!idxs.length) {
-          return await interaction.followUp({ content: '❌ 沒有有效的時段。', flags: MessageFlags.Ephemeral });
-        }
-        const canForce = rot.creatorId === interaction.user.id
-          || isSuperAdmin(interaction.user.id, interaction.memberPermissions);
-
-        // 退班看的是「你在不在那一格」，不是「誰按的登記」——
-        // 所以別人代登記給你的班，你自己也退得掉。
-        // colors 保留不動，之後再排回來還是同一個顏色。
-        let res;
-        try {
-          res = await rotDropSlots(ref, idxs, interaction.user.id, canForce);
-        } catch (e) {
-          if (e.message !== 'GONE') console.error('退班交易失敗:', e.message);
-          return await interaction.followUp({
-            content: e.message === 'GONE' ? '❌ 這張排班表已經不存在了。' : '⏳ 這次沒寫進去，請再試一次。',
-            flags: MessageFlags.Ephemeral
-          });
-        }
-
-        const merged = { ...rot, slots: res.slots };
-        cacheRot(rotId, merged);
-        await interaction.editReply({
-          embeds: [buildRotationEmbed(merged)],
-          components: buildRotationComponents(rotId, merged)
-        });
-
-        let note;
-        if (res.written.length) {
-          const forced = res.detail.filter(d => !d.isOwner);
-          note = `🗑️ 已退掉 ${res.written.length} 段：${rotSlotRangeLabel(rot, res.written)}`;
-          const kept = res.detail.filter(d => d.remain.length);
-          if (kept.length) {
-            note += '\n🤝 這幾段還有別人在：' + kept
-              .map(d => `${rotSlotLabel(rot, d.idx)} → ${d.remain.map(u => `<@${u.userId}>`).join('、')}`)
-              .join('；');
-          }
-          if (forced.length) {
-            note += '\n👮 代為取消：' + forced
-              .map(d => `${rotSlotLabel(rot, d.idx)}（原本是 ${d.occupants.map(u => `<@${u.userId}>`).join('、')}）`)
-              .join('；');
-          }
-        } else {
-          note = '😅 一段都沒退掉。';
-        }
-        if (res.skipped.length) note += '\n' + rotSkipReport(rot, res.skipped);
-        return await interaction.followUp({ content: note.slice(0, 1900), flags: MessageFlags.Ephemeral });
-      }
-
-      // 熱門地圖排隊：認領時段。沒開團練時一格只能一人，先搶先贏；開了團練則可併團。
-      if (customId.startsWith('rot_take_') || customId.startsWith('rot_support_')) {
-        await interaction.deferUpdate();
-        const asSupport = customId.startsWith('rot_support_');
-        const rotId = customId.replace(asSupport ? 'rot_support_' : 'rot_take_', '');
-        const ref = db.collection('map_rotations').doc(rotId);
-        const doc = await ref.get().catch(() => null);
-        if (!doc?.exists) {
-          return await interaction.followUp({ content: '❌ 這張排班表已經不存在了。', flags: MessageFlags.Ephemeral });
-        }
-        const rot = doc.data();
-        if (rot.isClosed) {
-          return await interaction.followUp({ content: '🚪 這張排班表已經結束了。', flags: MessageFlags.Ephemeral });
-        }
-
-        // 可以一次勾好幾段，而且過去的時段也能勾（補登「打完忘了按」的班）
-        const idxs = rotParseIdxList(interaction.values, rot);
-        if (!idxs.length) {
-          return await interaction.followUp({ content: '❌ 沒有有效的時段。', flags: MessageFlags.Ephemeral });
-        }
-
-        const prof = (await fetchProfile(interaction.user.id)).data;
-        const ign = prof.mainIgn || interaction.member?.displayName || interaction.user.username;
-        const colors = rotAssignColor(rot, interaction.user.id);
-        const curIdx = rotCurrentIndex(rot);
-        const at = Date.now();
-
-        let res;
-        try {
-          res = await rotClaimSlots(ref, idxs, () => {
-            const me = { userId: interaction.user.id, ign, at };
-            if (asSupport) me.support = true;        // 外援不分攤費用
-            return me;
-          }, { [`colors.${interaction.user.id}`]: colors[interaction.user.id] });
-        } catch (e) {
-          const msg = ROT_CLAIM_ERRORS[e.message];
-          if (!msg) console.error('認領時段交易失敗:', e.message);
-          return await interaction.followUp({
-            content: msg || '⏳ 這次沒寫進去（可能同時有人在搶），請再按一次。',
-            flags: MessageFlags.Ephemeral
-          });
-        }
-
-        const merged = { ...rot, slots: res.slots, colors };
-        cacheRot(rotId, merged);
-        await interaction.editReply({
-          embeds: [buildRotationEmbed(merged)],
-          components: buildRotationComponents(rotId, merged)
-        });
-
-        let note;
-        if (res.written.length) {
-          const ahead = res.written.filter(i => i >= curIdx).length;
-          const back = res.written.length - ahead;
-          note = `✅ 已登記 ${res.written.length} 段：${rotSlotRangeLabel(rot, res.written)}`
-            + (ahead ? `\n⏰ 其中 ${ahead} 段還沒到，到點機器人會 tag 你。` : '')
-            + (back ? `\n⏪ 其中 ${back} 段是補登已經打完的時間。` : '')
-            + (asSupport ? '\n🆘 你是**外援**，這些時段**不跟你收費**，謝謝幫忙顧圖！' : '')
-            + '\n要反悔的話用下面的「❌ 取消時段」選單。';
-        } else {
-          note = '😅 一段都沒寫進去。';
-        }
-        if (res.skipped.length) note += '\n' + rotSkipReport(rot, res.skipped);
-        return await interaction.followUp({ content: note.slice(0, 1900), flags: MessageFlags.Ephemeral });
       }
 
       // 管理員從全體總覽挑一個人看明細（唯讀，不給操作鈕免得改到別人的）
@@ -4909,10 +4782,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         if (rot.settled) return interaction.editReply('💡 這張表已經結算過了。');
 
-        // 賣價必填，而且打錯字不能當 0：一旦結算就標記 settled，之後不能改
-        const sellPrice = parseMoneyStrict(interaction.fields.getTextInputValue('rot_sell_price'));
+        // 表單欄位寫著「沒賣掉就留空」，所以留空 = 0。但有填卻看不懂不能當 0：
+        // 一旦結算就標記 settled，之後不能改。
+        const sellRaw = (interaction.fields.getTextInputValue('rot_sell_price') || '').trim();
+        const sellPrice = sellRaw === '' ? 0 : parseMoneyStrict(sellRaw);
         if (sellPrice === null) {
-          return interaction.editReply('❌ 賣價看不懂，這次**沒有**結算。請重新按結算，填數字，例如 `500w`、`1000萬`、`1億`；沒賣出去就填 `0`。');
+          return interaction.editReply('❌ 賣價看不懂，這次**沒有**結算。請重新按結算，填數字，例如 `500w`、`1000萬`、`1億`；沒賣出去就留空或填 `0`。');
         }
         const modeRaw = (interaction.fields.getTextInputValue('rot_split_mode') || '').trim();
         const splitMode = rotParseSplitMode(modeRaw, rot.splitMode || ROT_SPLIT_EVEN);
@@ -6276,7 +6151,8 @@ async function rotClaimSlots(ref, idxs, makeOccupant, colorsPatch) {
 
 const ROT_SKIP_LABEL = {
   BAD: '時段不存在', DUP: '已經在裡面了', TAKEN: '已經被別人占走', FULL: '人滿了',
-  EMPTY: '本來就是空的', NOTYOURS: '不是你的班（要本人、開表者或管理員才能退）'
+  EMPTY: '本來就是空的', NOTYOURS: '不是你的班（要本人、開表者或管理員才能退）',
+  PAST: '這段已經打完了，不能自己退（要更正請找開表者或管理員）'
 };
 
 // 一次退掉多個格子。本人只退自己那一份（團練時別人還留著），
@@ -6286,6 +6162,9 @@ async function rotDropSlots(ref, idxs, userId, canForce) {
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('GONE');
     const live = snap.data();
+    // 結束或結算之後班表就是帳的依據，不能再動（不然已經公開貼出的結算會跟面板對不上）
+    if (live.isClosed || live.settled) throw new Error('CLOSED');
+    const nowMs = Date.now();
     const written = [], skipped = [], detail = [];
     let slots = live.slots || {};
     const patch = {};
@@ -6293,6 +6172,10 @@ async function rotDropSlots(ref, idxs, userId, canForce) {
       if (!Number.isFinite(idx) || idx < 0 || idx >= live.slotCount) { skipped.push({ idx, reason: 'BAD' }); continue; }
       const occupants = rotSlotUsers({ slots }, idx);
       if (!occupants.length) { skipped.push({ idx, reason: 'EMPTY' }); continue; }
+      // 已經打完的格子不能自己退：結算前把打完的班退掉就能逃掉分攤。
+      // 開表者與管理員（canForce）保留更正的權利。
+      const ended = rotSlotMs(live, idx) + rotSlotLen(live) * 60000 <= nowMs;
+      if (ended && !canForce) { skipped.push({ idx, reason: 'PAST' }); continue; }
       const isOwner = occupants.some(u => u.userId === userId);
       if (!isOwner && !canForce) { skipped.push({ idx, reason: 'NOTYOURS' }); continue; }
       const remain = isOwner ? occupants.filter(u => u.userId !== userId) : [];
@@ -6370,6 +6253,8 @@ function rotPickerItems(rot, mode, userId, targetUid, canForce, nowMs) {
     const out = [];
     for (let i = 0; i < rot.slotCount; i++) {
       if (!rotSlotUsers(rot, i).length) continue;
+      // 已經打完的格子，一般人不能退（見 rotDropSlots），就不要列出來讓人選
+      if (!canForce && rotSlotMs(rot, i) + rotSlotLen(rot) * 60000 <= nowMs) continue;
       // 一般人只列自己在的格子（含別人代登記給他的）；開表者與管理員可以退任何人的
       if (canForce || rotHasUser(rot, i, userId)) out.push({ idx: i, n: 0 });
     }
@@ -6568,7 +6453,8 @@ function rotIsMoneyRole(rot, uid) { return uid === rotPayerId(rot) || uid === ro
 function rotLastPlayers(rot, nowMs = Date.now()) {
   const upTo = Math.min(rot.slotCount, rotCurrentIndex(rot, nowMs) + 1);
   for (let i = upTo - 1; i >= 0; i--) {
-    const u = rotSlotUsers(rot, i);
+    // 外援不算：外援來顧圖不分攤費用，不該因為補登最後一格就取得決定賣價與分攤方式的權力
+    const u = rotSlotUsers(rot, i).filter(x => !x.support);
     if (u.length) return u.map(x => x.userId);
   }
   return [];
@@ -6583,12 +6469,13 @@ function rotCanSettle(rot, interaction, nowMs = Date.now()) {
     || rotLastPlayers(rot, nowMs).includes(uid);
 }
 
-// 誰可以幫別人代按：開表者、墊付人、收款人、管理員，以及同一張表裡有排班的人
+// 誰可以幫別人代按：開表者、墊付人、收款人、管理員。
+// 以前連「表上有排班的人（含外援）」都可以，結果任何人都能把別人登記成要分攤的成員，
+// 被登記的人只收到一則私訊就被收費；也能把人登記成外援讓他免費。
 function rotCanProxy(rot, interaction) {
   const uid = interaction.user.id;
   if (uid === rot.creatorId || rotIsMoneyRole(rot, uid)) return true;
-  if (isSuperAdmin(uid, interaction.memberPermissions)) return true;
-  return Object.keys(rot.slots || {}).some(k => rotHasUser(rot, Number(k), uid));
+  return isSuperAdmin(uid, interaction.memberPermissions);
 }
 
 // 外援：有來顧圖但不分攤費用的人
@@ -6861,14 +6748,17 @@ function buildRotationComponents(rotId, rot, nowMs = Date.now()) {
 // 已結算 → throw SETTLED；表不存在 → throw GONE。
 // 目的：兩個人同時按結算（或雙擊）時，只有第一個會成功，不會公開貼兩份。
 async function rotClaimSettle(ref, patch) {
-  return db.runTransaction(async (tx) => {
+  const live = await db.runTransaction(async (tx) => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw new Error('GONE');
-    const live = snap.data();
-    if (live.settled) throw new Error('SETTLED');
+    const cur = snap.data();
+    if (cur.settled) throw new Error('SETTLED');
     tx.update(ref, patch);
-    return live;
+    return cur;
   });
+  // 寫進資料庫後也要更新快取，不然 2 分鐘內跳表單、判斷權限時還讀到「沒結算」的舊資料
+  cacheRot(ref.id, { ...live, ...patch });
+  return live;
 }
 
 // 公開貼出結算報告，並把排班面板一起更新成已結束

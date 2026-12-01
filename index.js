@@ -251,10 +251,13 @@ function parseDeadline(inputStr) {
     if (ms <= now.getTime()) ms += 86400000; // 已過就算明天同一時刻
     return ms;
   }
-  const parsed = Date.parse(inputStr);
-  if (!isNaN(parsed) && parsed > now.getTime()) return parsed;
-  const num = parseInt(str);
-  return (!isNaN(num) && num > 0) ? now.getTime() + num * 60000 : null;
+  // 完整日期一律當台北時間（Render 跑 UTC，用 Date.parse 會整整差 8 小時）。
+  // 已經過去的日期直接視為無效，不再掉到下面變成「2026 分鐘後」。
+  const abs = rotParseWhen(inputStr, now.getTime(), false);
+  if (abs !== null) return abs > now.getTime() ? abs : null;
+  // 只有純數字才當作「幾分鐘後」
+  if (/^\d+$/.test(str) && parseInt(str) > 0) return now.getTime() + parseInt(str) * 60000;
+  return null;
 }
 
 // 嚴格日期時間解析與驗證函式
@@ -283,12 +286,33 @@ function parseStrictPartyTimestamp(dateStr, timeStr) {
   return isNaN(ms) ? null : ms;
 }
 
+const MONEY_MAX = 1e13;   // 單筆金額上限（10 兆），超過視為輸入錯誤
+
+// 寬鬆版：看不懂就回 0，給經驗值等「0 也沒關係」的地方用。
+// 支援 1.5w、150萬、2e、1億500萬 這類寫法，結果一律四捨五入成整數。
 function parseMoneyInput(rawStr) {
   if (!rawStr) return 0;
-  const s = rawStr.toLowerCase().trim();
-  if (s.includes('w') || s.includes('萬')) return (parseFloat(s.replace(/[^0-9.]/g, '')) || 0) * 10000;
-  if (s.includes('e') || s.includes('億')) return (parseFloat(s.replace(/[^0-9.]/g, '')) || 0) * 100000000;
-  return parseInt(s.replace(/[^0-9]/g, '')) || 0;
+  const s = String(rawStr).toLowerCase().replace(/[,，\s]/g, '');
+  const yi = s.match(/(\d+(?:\.\d+)?)(?:億|e)/);
+  const wan = s.match(/(\d+(?:\.\d+)?)(?:萬|w)/);
+  if (yi || wan) {
+    const t = (yi ? parseFloat(yi[1]) * 100000000 : 0) + (wan ? parseFloat(wan[1]) * 10000 : 0);
+    return Number.isFinite(t) ? Math.round(t) : 0;
+  }
+  const n = parseInt(s.replace(/[^0-9]/g, ''));
+  return Number.isFinite(n) ? n : 0;
+}
+
+// 嚴格版：用在會動到錢的地方。
+// 空白 → null；有填但看不懂（「abc」「五千萬」「免費」）→ null；超過上限 → null。
+// 呼叫端遇到 null 要退回表單提示，不可以悄悄當成 0。「0」本身是合法的。
+function parseMoneyStrict(rawStr, { max = MONEY_MAX } = {}) {
+  const s = String(rawStr ?? '').trim().toLowerCase().replace(/[,，\s]/g, '');
+  if (!s) return null;
+  if (!/^(\d+(?:\.\d+)?(?:億|萬|e|w)?)+$/.test(s)) return null;
+  const v = parseMoneyInput(s);
+  if (!Number.isFinite(v) || v < 0 || v > max) return null;
+  return v;
 }
 
 function parseExpInput(rawStr, level) {
@@ -1706,7 +1730,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
           // 一定要把對方現有的資料帶進來。原本寫死空白，代填一次就把人家
           // 既有的分身全部清掉，而且無法復原。
           // 用 Fast 版本是因為接下來要 showModal，跳表單前不能超過 Discord 的 3 秒上限。
-          const prevProxy = (await fetchProfileFast(targetUser.id)).data;
+          // 讀取失敗（≠ 對方沒資料）一定要中止，不然會拿空資料去蓋掉對方的分身
+          const prevProxyRes = await fetchProfileFast(targetUser.id);
+          if (!prevProxyRes.ok) return interaction.reply({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
+          const prevProxy = prevProxyRes.data;
           wizardSessionMap.set(interaction.user.id, {
             userId: interaction.user.id,
             targetUserId: targetUser.id,
@@ -1914,7 +1941,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       if (customId === 'btn_trigger_wizard_main') {
-        const prev = (await fetchProfileFast(interaction.user.id)).data;
+        // 讀取失敗要中止：不然精靈拿空資料開場，按完成會把自己的分身全部覆蓋掉
+        const prevRes = await fetchProfileFast(interaction.user.id);
+        if (!prevRes.ok) return interaction.reply({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
+        const prev = prevRes.data;
         wizardSessionMap.set(interaction.user.id, {
           userId: interaction.user.id,
           targetUserId: interaction.user.id,
@@ -2117,7 +2147,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const parts = customId.split('_');
         const pId = parts[3];
         const type = parts[4];
-        const prev = (await fetchProfileFast(interaction.user.id)).data;
+        const prevRes = await fetchProfileFast(interaction.user.id);
+        if (!prevRes.ok) return interaction.reply({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
+        const prev = prevRes.data;
         let ign = prev.mainIgn || interaction.user.displayName, job = prev.mainJob || '黑騎士', lv = prev.mainLevel || '120';
         if (type === 'sub') {
           const s = prev.subs?.[parseInt(parts[5])];
@@ -4420,23 +4452,45 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        const doc = await db.collection('party_trainings').doc(pId).get();
-        if (!doc.exists) return interaction.editReply('❌ 揪團不存在。');
-        const pData = doc.data();
+        const pRef = db.collection('party_trainings').doc(pId);
+        const newKind = (interaction.fields.getTextInputValue('e_kind') || '').trim() || '組隊';
+        const newTarget = (interaction.fields.getTextInputValue('e_target') || '').trim();
+        // 人數上限跟 /揪團 指令一樣限制在 2 ~ 30，不然可以填 99999
+        const newMax = Math.min(30, Math.max(2, parseInt(interaction.fields.getTextInputValue('e_max')) || 6));
+        const newNote = interaction.fields.getTextInputValue('e_note')?.trim() || '無';
 
-        pData.kind = (interaction.fields.getTextInputValue('e_kind') || '').trim() || '組隊';
-        pData.target = interaction.fields.getTextInputValue('e_target').trim();
-        pData.date = newDate;
-        pData.startTime = newTime;
-        pData.startTimestamp = startTimestamp;
-        pData.maxCount = Math.max(2, parseInt(interaction.fields.getTextInputValue('e_max')) || 6);
-        pData.bindReq = interaction.fields.getTextInputValue('e_note')?.trim() || '無';
-        pData.reminded30m = false; // 修改時間後重置提醒標記
+        // 用 transaction 讀取「現在的」成員再只改這幾個欄位。
+        // 以前是整份 update(pData)：隊長編輯期間有人報名，會被舊快照整個蓋掉。
+        let merged;
+        try {
+          merged = await db.runTransaction(async (tx) => {
+            const snap = await tx.get(pRef);
+            if (!snap.exists) throw new Error('GONE');
+            const live = snap.data();
+            const n = (live.members || []).length;
+            if (newMax < n) { const err = new Error('TOO_FEW'); err.count = n; throw err; }
+            const patch = {
+              kind: newKind,
+              target: newTarget || live.target,      // 目標留空就沿用原本的
+              date: newDate,
+              startTime: newTime,
+              startTimestamp,
+              maxCount: newMax,
+              bindReq: newNote,
+              reminded30m: false                     // 修改時間後重置提醒標記
+            };
+            tx.update(pRef, patch);
+            return { ...live, ...patch };
+          });
+        } catch (e) {
+          if (e.message === 'GONE') return interaction.editReply('❌ 揪團不存在。');
+          if (e.message === 'TOO_FEW') return interaction.editReply(`❌ 目前已經有 **${e.count}** 人報名，人數上限不能低於 ${e.count}。這次沒有更動任何內容。`);
+          console.error('修改揪團失敗:', e);
+          return interaction.editReply('❌ 修改失敗，這次沒有更動任何內容，請再試一次。');
+        }
 
-        const isFull = (pData.members || []).length >= pData.maxCount;
-
-        await db.collection('party_trainings').doc(pId).update(pData);
-        await refreshPartyMessage(pId, pData, isFull, interaction);
+        const isFull = (merged.members || []).length >= merged.maxCount;
+        await refreshPartyMessage(pId, merged, isFull, interaction);
         return await interaction.editReply('✅ 揪團資訊已成功更新！');
       }
 
@@ -4444,12 +4498,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (customId.startsWith('modal_pity_donate_')) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const bId = customId.replace('modal_pity_donate_', '');
-        const amt = parseMoneyInput(interaction.fields.getTextInputValue('input_pity_amount'));
+        const amt = parseMoneyStrict(interaction.fields.getTextInputValue('input_pity_amount'));
         const doc = await db.collection('active_bets').doc(bId).get();
         if (!doc.exists) return interaction.editReply('❌ 賭局不存在。');
         const d = doc.data();
 
-        if (amt <= 0) return interaction.editReply('❌ 金額無效！');
+        if (amt === null || amt <= 0) return interaction.editReply('❌ 金額無效！請填數字，例如 `100w`、`500萬`、`1e`。');
         const prev = await fetchUserDocSafe(interaction.user.id);
         const ign = prev.nickname || prev.mainIgn || interaction.user.displayName;
 
@@ -4520,7 +4574,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const startRaw = (interaction.fields.getTextInputValue('mq_start') || '').trim();
         const endRaw = (interaction.fields.getTextInputValue('mq_end') || '').trim();
         const buyRaw = (interaction.fields.getTextInputValue('mq_buy') || '').trim();
-        const buyPrice = parseMoneyInput(buyRaw);
+        // 有填但看不懂（「abc」「免費」）不能悄悄變成 0 ＝ 免費團，要退回讓他重填
+        const buyParsed = buyRaw === '' ? 0 : parseMoneyStrict(buyRaw);
+        if (buyParsed === null) {
+          return await interaction.editReply('❌ 買圖價格看不懂。請填數字，例如 `500w`、`1000萬`、`1億`；填 `0` 是免費團；還沒決定就留空。');
+        }
+        const buyPrice = buyParsed;
         const priceSet = buyRaw !== '';
 
         let startMs;
@@ -4708,7 +4767,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const mapName = (interaction.fields.getTextInputValue('rot_e_map') || '').trim() || rot.mapName;
         const note = (interaction.fields.getTextInputValue('rot_e_note') || '').trim() || '無特殊備註';
         const buyRaw = (interaction.fields.getTextInputValue('rot_e_buy') || '').trim();
-        const buyPrice = parseMoneyInput(buyRaw);
+        const buyParsed = buyRaw === '' ? 0 : parseMoneyStrict(buyRaw);
+        if (buyParsed === null) {
+          return interaction.editReply('❌ 買圖價格看不懂，這次沒有更動任何內容。請填數字，例如 `500w`、`1000萬`、`1億`；填 `0` 是免費團；還沒決定就留空。');
+        }
+        const buyPrice = buyParsed;
         const priceSet = buyRaw !== '';
         const splitRaw = (interaction.fields.getTextInputValue('rot_e_split') || '').trim();
         const splitMode = rotParseSplitMode(splitRaw, rot.splitMode || ROT_SPLIT_EVEN);
@@ -4744,7 +4807,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         if (rot.settled) return interaction.editReply('💡 這張表已經結算過了。');
 
-        const sellPrice = parseMoneyInput(interaction.fields.getTextInputValue('rot_sell_price'));
+        // 賣價必填，而且打錯字不能當 0：一旦結算就標記 settled，之後不能改
+        const sellPrice = parseMoneyStrict(interaction.fields.getTextInputValue('rot_sell_price'));
+        if (sellPrice === null) {
+          return interaction.editReply('❌ 賣價看不懂，這次**沒有**結算。請重新按結算，填數字，例如 `500w`、`1000萬`、`1億`；沒賣出去就填 `0`。');
+        }
         const modeRaw = (interaction.fields.getTextInputValue('rot_split_mode') || '').trim();
         const splitMode = rotParseSplitMode(modeRaw, rot.splitMode || ROT_SPLIT_EVEN);
 
@@ -4961,13 +5028,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const title = interaction.fields.getTextInputValue('bet_title').trim();
         const options = parseBetOptions(interaction.fields.getTextInputValue('bet_options'));
         const deadline = parseDeadline(interaction.fields.getTextInputValue('bet_deadline').trim());
-        const seedMoney = parseMoneyInput(interaction.fields.getTextInputValue('bet_seed'));
+        const seedRaw = (interaction.fields.getTextInputValue('bet_seed') || '').trim();
+        const seedMoney = seedRaw === '' ? 0 : parseMoneyStrict(seedRaw);
 
         if (options.length < BET_MIN_OPTIONS) {
           return interaction.editReply(`❌ 至少要有 ${BET_MIN_OPTIONS} 個選項，每行填一個。目前只讀到 ${options.length} 個。`);
         }
         if (!deadline) {
-          return interaction.editReply('❌ 截止時間格式無效！可以填 `15m`、`1h`、`21:30`（台北時間）。');
+          return interaction.editReply('❌ 截止時間格式無效，或已經是過去的時間！可以填 `15m`、`1h`、`21:30`，或 `2026-12-05 20:00`（都是台北時間）。');
+        }
+        if (seedMoney === null) {
+          return interaction.editReply('❌ 底池金額看不懂。請填數字，例如 `500w`、`1000萬`、`1億`；不加底池就留空。');
         }
 
         const bRef = db.collection('active_bets').doc();
@@ -4995,7 +5066,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const cut = rest.lastIndexOf('_');
         const bId = rest.slice(0, cut);
         const optIdx = parseInt(rest.slice(cut + 1));
-        const amt = parseMoneyInput(interaction.fields.getTextInputValue('bet_amount'));
+        const amt = parseMoneyStrict(interaction.fields.getTextInputValue('bet_amount'));
 
         const doc = await db.collection('active_bets').doc(bId).get();
         if (!doc.exists) return interaction.editReply('❌ 賭局已失效。');
@@ -5003,6 +5074,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (d.isSettled) return interaction.editReply('🛑 該賭局已結算完畢！');
         if (Date.now() >= d.deadline) return interaction.editReply('🛑 該賭局已截止下注！');
         if (isNaN(optIdx) || !d.options[optIdx]) return interaction.editReply('❌ 選項無效。');
+        if (amt === null) return interaction.editReply('❌ 下注金額看不懂。請填數字，例如 `100w`、`500w`、`1e`。');
         if (amt < 1000000) return interaction.editReply('❌ 最低下注 100 萬楓幣（可填 100w、500w、1e）。');
 
         const prev = await fetchUserDocSafe(interaction.user.id);
@@ -5682,6 +5754,9 @@ function rotParseWhen(input, nowMs = Date.now(), assumeFuture = true) {
     if (m) { hh = +m[1]; mi = +m[2]; }
   }
   if (hh === null || hh > 23 || mi > 59 || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  // 日期要真的存在：2/30 不能被 Date.UTC 悄悄進位成 3/2
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null;
 
   let ms = tpeWallClockToMs(y, mo, d, hh, mi);
   // 只填了時間而且已經過了：12 小時內當作「今天稍早」（10:00 開表要補登 09:30 的圖），

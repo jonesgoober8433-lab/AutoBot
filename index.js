@@ -1268,7 +1268,35 @@ client.on(Events.GuildMemberAdd, async (member) => {
 // ==========================================
 // 7. 核心互動監聽
 // ==========================================
+// 「Auto-Bot 正在思考…」保險絲：deferReply 之後超過時限還沒回覆，就把轉圈換成說明文字，
+// 並在 Render Logs 記下是哪個指令／按鈕。之後真正的結果出來，一樣會蓋掉這段文字。
+// deferUpdate（沒有轉圈、改的是原面板）不處理，免得把公開面板蓋掉。
+const SLOW_REPLY_MS = 20000;
+const SLOW_REPLY_MSG = '⏳ 這一步花的時間比平常久，你的動作**可能已經完成了**。\n'
+  + '請先按面板上的「🔄 即時更新」確認，**不要直接重按**，以免重複送出。';
+
+function armSlowReplyGuard(interaction, ms = SLOW_REPLY_MS) {
+  if (typeof interaction.deferReply !== 'function') return;
+  const label = interaction.commandName || interaction.customId || 'unknown';
+  const deferReply = interaction.deferReply.bind(interaction);
+  interaction.deferReply = async (...args) => {
+    const startedAt = Date.now();
+    const result = await deferReply(...args);
+    setTimeout(async () => {
+      if (interaction.replied) return;
+      console.error(`⏱️ 互動超過 ${Date.now() - startedAt}ms 未回覆：${label}（使用者 ${interaction.user?.id}）`);
+      // 送出前再看一次，避免蓋掉剛好同時送達的正式結果
+      if (!interaction.replied) {
+        await interaction.editReply({ content: SLOW_REPLY_MSG })
+          .catch(e => console.error(`逾時提示送出失敗（${label}）：`, e.message));
+      }
+    }, ms).unref();
+    return result;
+  };
+}
+
 client.on(Events.InteractionCreate, async (interaction) => {
+  armSlowReplyGuard(interaction);
   try {
     // ----------------------------------------
     // [A] 斜線指令分派

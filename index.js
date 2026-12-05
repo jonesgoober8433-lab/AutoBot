@@ -164,6 +164,13 @@ const client = new Client({
 client.on('error', (err) => console.error('⚠️ Discord Client 發生錯誤:', err));
 
 // Discord 限流診斷：套件遇到限流會安靜地睡到時間到才重送，畫面就一直「正在思考」且沒有任何紀錄。
+// 收到 429 後的那段等待不會觸發 rateLimited，只有 response 事件看得到，所以失敗回應要在這裡記。
+// req.route 是套件已把 id 與 token 換掉的樣板路徑；不要改記 req.path（內含互動 token）。
+client.rest.on('response', (req, res) => {
+  if (res.status < 400) return;
+  const h = (k) => res.headers?.get(k) ?? '-';
+  console.warn(`🚦 Discord 回應失敗：${req.method} ${req.route} → ${res.status}（retry-after=${h('retry-after')}, scope=${h('x-ratelimit-scope')}, global=${h('x-ratelimit-global')}, via=${h('via')}, server=${h('server')}）`);
+});
 // 網址裡的互動 token 不能寫進 Logs，一律遮掉。
 const maskRoute = (r) => String(r || '').replace(/[A-Za-z0-9_\-.]{40,}/g, '***');
 client.rest.on('rateLimited', (i) => {
@@ -2111,11 +2118,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       // 3. 揪團報名入口
       if (customId.startsWith('party_join_')) {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        // 刻意不先 defer：「defer 後再 editReply」那條路送不出去（2026-12-05），直接 reply 走的是確定通的 callback。
+        // 因此名冊要用 3 秒內一定返回的快速讀取。
         const pId = customId.replace('party_join_', '');
         const joinStartedAt = Date.now();
-        const prev = await fetchUserDocSafe(interaction.user.id);
-        console.log(`🔎 party_join 讀名冊完成 ${Date.now() - joinStartedAt}ms`);
+        const prevRes = await fetchProfileFast(interaction.user.id);
+        console.log(`🔎 party_join 讀名冊完成 ${Date.now() - joinStartedAt}ms（ok=${prevRes.ok}）`);
+        if (!prevRes.ok) return interaction.reply({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
+        const prev = prevRes.data;
 
         const allChars = [];
         if (prev.mainIgn) allChars.push({ ign: prev.mainIgn, job: prev.mainJob || '黑騎士', lv: prev.mainLevel || '120', isMain: true, idx: -1 });
@@ -2147,7 +2157,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         rows.push(customRow);
 
         console.log(`🔎 party_join 準備送出選單 ${Date.now() - joinStartedAt}ms（${allChars.length} 隻角色、${rows.length} 排）`);
-        await interaction.editReply({ content: '👉 **請選擇要報名加入的遊戲角色：**', components: rows });
+        await interaction.reply({ content: '👉 **請選擇要報名加入的遊戲角色：**', components: rows, flags: MessageFlags.Ephemeral });
         console.log(`🔎 party_join 已送達 ${Date.now() - joinStartedAt}ms`);
         return;
       }

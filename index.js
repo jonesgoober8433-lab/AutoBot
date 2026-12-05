@@ -11,10 +11,21 @@ const {
 const express = require('express');
 const admin = require('firebase-admin');
 const cron = require('node-cron');
+const util = require('util');
 
 // ==========================================
 // 0. 全域防崩潰守護
 // ==========================================
+// Logs 不能出現互動 token（拿到的人可以在 15 分鐘內冒用機器人回覆）。
+// 套件丟出的錯誤物件會帶著完整網址，所以在輸出前統一遮掉。
+const redactTokens = (text) => text
+  .replace(/(\/(?:webhooks|interactions)\/\d+\/)[A-Za-z0-9_\-.%]{20,}/g, '$1***')
+  .replace(/aW50ZXJhY3Rpb246[A-Za-z0-9_\-.=]+/g, '***');
+for (const level of ['log', 'info', 'warn', 'error']) {
+  const write = console[level].bind(console);
+  console[level] = (...args) => write(redactTokens(util.format(...args)));
+}
+
 process.on('unhandledRejection', (reason, promise) => {
   console.error('⚠️ 攔截到未處理的 Promise 拒絕:', reason);
 });
@@ -180,6 +191,10 @@ client.rest.on('invalidRequestWarning', (i) => {
   console.warn(`🚦 Discord 無效請求累計 ${i.count} 次，剩餘 ${Math.round(i.remainingTime)}ms`);
 });
 client.rest.options.invalidRequestWarningInterval = 50;
+// 互動回覆的網址（/webhooks）曾被封鎖 35 分鐘，套件預設會一直睡到解除，醒來時 token 早已過期。
+// 要等超過 10 秒就直接放棄、讓錯誤進 Logs；一般幾秒的限流照常等待重送。
+const WEBHOOK_GIVE_UP_MS = 10000;
+client.rest.options.rejectOnRateLimit = (d) => d.route.startsWith('/webhooks') && d.retryAfter > WEBHOOK_GIVE_UP_MS;
 
 // ==========================================
 // 4. 輔助計算工具與里程碑判定
@@ -1291,7 +1306,93 @@ client.on(Events.GuildMemberAdd, async (member) => {
 // deferUpdate（沒有轉圈、改的是原面板）不處理，免得把公開面板蓋掉。
 const SLOW_REPLY_MS = 20000;
 const SLOW_REPLY_MSG = '⏳ 這一步花的時間比平常久，你的動作**可能已經完成了**。\n'
-  + '請先按面板上的「🔄 即時更新」確認，**不要直接重按**，以免重複送出。';
+  + '請稍後重新打開面板或名片確認，**不要直接重按**，以免重複送出。';
+
+// 延遲 defer：回覆走兩條路。第一次回應（reply／update）一直很穩；
+// defer 之後的 editReply 走 /webhooks，這條在 Render 上會被 Cloudflare 暫時封鎖。
+// 所以收到 defer 先不送出，1.8 秒內做完就直接當第一次回應送出；做不完才真的 defer（Discord 時限 3 秒）。
+const LAZY_DEFER_MS = 1800;
+
+function installLazyDefer(interaction, ms = LAZY_DEFER_MS) {
+  if (typeof interaction.deferReply !== 'function') return async () => {};
+  const receivedAt = Date.now();
+  const label = interaction.commandName || interaction.customId || 'unknown';
+  const real = {};
+  for (const name of ['deferReply', 'deferUpdate', 'reply', 'update', 'editReply', 'followUp', 'deleteReply', 'fetchReply']) {
+    if (typeof interaction[name] === 'function') real[name] = interaction[name].bind(interaction);
+  }
+  let pending = null;          // 還沒送出的 defer：{ type, args }
+  let sending = null;          // 正在送出的第一次回應
+  let timer = null;
+
+  const idle = async () => { while (sending) await sending.catch(() => {}); };
+
+  const arm = () => {
+    timer = setTimeout(() => {
+      flush().catch(e => console.error(`延遲 defer 送出失敗（${label}）：`, e.message));
+    }, Math.max(0, ms - (Date.now() - receivedAt)));
+  };
+
+  // 送出第一次回應。等待期間讓 interaction.deferred 保持 true，其他程式才不會又回應一次。
+  async function respond(op, isDefer) {
+    const waiting = pending;
+    pending = null;
+    clearTimeout(timer);
+    interaction.deferred = false;      // 套件的方法會檢查這個旗標
+    const job = op(waiting);
+    interaction.deferred = true;
+    sending = job;
+    try {
+      const result = await job;
+      interaction.deferred = isDefer;
+      return result;
+    } catch (e) {
+      interaction.deferred = !isDefer;
+      if (!isDefer) { pending = waiting; arm(); }   // 內容送不出去：回到等待中，錯誤處理還能回覆
+      throw e;
+    } finally {
+      sending = null;
+    }
+  }
+
+  async function flush() {
+    await idle();
+    if (pending) await respond((p) => real[p.type](...p.args), true);
+  }
+
+  for (const type of ['deferReply', 'deferUpdate']) {
+    if (!real[type]) continue;
+    interaction[type] = async (...args) => {
+      if (interaction.deferred || interaction.replied) return real[type](...args);  // 照套件原本的方式報錯
+      pending = { type, args };
+      interaction.deferred = true;
+      arm();
+    };
+  }
+
+  interaction.editReply = async (options) => {
+    await idle();
+    const o = typeof options === 'string' ? { content: options } : options;
+    if (pending && !o.message) {
+      const result = await respond((p) => p.type === 'deferReply'
+        ? real.reply({ ...o, flags: p.args[0]?.flags, withResponse: true })
+        : real.update({ ...o, withResponse: true }), false);
+      return result?.resource?.message;
+    }
+    await flush();
+    return real.editReply(options);
+  };
+
+  // 補訊息之前一定先真的確認：若拿它當第一次回覆，後面的 editReply 就改不到原面板
+  interaction.followUp = async (options) => { await flush(); return real.followUp(options); };
+
+  for (const name of ['deleteReply', 'fetchReply']) {
+    if (!real[name]) continue;
+    interaction[name] = async (...args) => { await flush(); return real[name](...args); };
+  }
+
+  return flush;
+}
 
 function armSlowReplyGuard(interaction, ms = SLOW_REPLY_MS) {
   if (typeof interaction.deferReply !== 'function') return;
@@ -1315,6 +1416,7 @@ function armSlowReplyGuard(interaction, ms = SLOW_REPLY_MS) {
 
 client.on(Events.InteractionCreate, async (interaction) => {
   armSlowReplyGuard(interaction);
+  const flushDefer = installLazyDefer(interaction);   // 要裝在保險絲之後
   try {
     // ----------------------------------------
     // [A] 斜線指令分派
@@ -3331,6 +3433,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       // 快速登記：選到哪隻就幫那隻加次數，加完直接刷新同一個面板
       if (customId === 'raid_sel_plus7') {
         await interaction.deferUpdate();
+        await flushDefer();   // 金額／次數會累加：先真的確認互動，部署重疊時另一個實例會在這裡停下
         const step = RAID_FREE_CAP;
         const profile = await fetchUserDocSafe(interaction.user.id);
         const rows = getRaidState(profile);
@@ -4510,6 +4613,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       // 11. 賭局同情救濟
       if (customId.startsWith('modal_pity_donate_')) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await flushDefer();   // 金額／次數會累加：先真的確認互動，部署重疊時另一個實例會在這裡停下
         const bId = customId.replace('modal_pity_donate_', '');
         const amt = parseMoneyStrict(interaction.fields.getTextInputValue('input_pity_amount'));
         if (amt === null || amt <= 0) return interaction.editReply('❌ 金額無效！請填數字，例如 `100w`、`500萬`、`1e`。');
@@ -5108,6 +5212,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       // 下注金額
       if (customId.startsWith('modal_bet_amount_')) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        await flushDefer();   // 金額／次數會累加：先真的確認互動，部署重疊時另一個實例會在這裡停下
         const rest = customId.replace('modal_bet_amount_', '');
         const cut = rest.lastIndexOf('_');
         const bId = rest.slice(0, cut);
@@ -5262,7 +5367,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // 而資料庫的寫入通常已經成功了（下注、登記都是先寫再回覆），
     // 叫人重試＝叫人下注兩次。只能請他先去確認。
     const MSG = '⚠️ 這一步出了狀況，但你的動作**可能已經完成了**。\n'
-      + '請先按面板上的「🔄 即時更新」確認，**不要直接重試**，以免重複送出。';
+      + '請稍後重新打開面板或名片確認，**不要直接重試**，以免重複送出。';
     try {
       if (interaction.deferred || interaction.replied) {
         await interaction.editReply({ content: MSG }).catch(() => {});
@@ -5270,6 +5375,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await interaction.reply({ content: MSG, flags: MessageFlags.Ephemeral }).catch(() => {});
       }
     } catch {}
+  } finally {
+    // 做完卻沒回任何東西（例如只需要確認按鈕）：把還沒送的 defer 送出去
+    await flushDefer().catch(e => console.error('延遲 defer 收尾失敗：', e.message));
   }
 });
 

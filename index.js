@@ -6,12 +6,14 @@ const {
   UserSelectMenuBuilder,
   ButtonBuilder, ButtonStyle,
   ModalBuilder, TextInputBuilder, TextInputStyle,
-  EmbedBuilder, PermissionFlagsBits, Events, MessageFlags
+  EmbedBuilder, PermissionFlagsBits, Events, MessageFlags, AttachmentBuilder
 } = require('discord.js');
 const express = require('express');
 const admin = require('firebase-admin');
 const cron = require('node-cron');
 const util = require('util');
+const fs = require('fs');
+const path = require('path');
 
 // ==========================================
 // 0. 全域防崩潰守護
@@ -216,22 +218,19 @@ async function checkLevelMilestone(guild, user, prevLevel, newLevel, mainIgn, jo
   const prevDecade = Math.floor(pL / 10);
   const newDecade = Math.floor(nL / 10);
 
-  if (newDecade > prevDecade && nL >= 120) {
-    const milestoneLevel = Math.min(200, newDecade * 10);
+  // 200 不在這裡發：由登頂大卡（lv199Transition → lvSendSummit）處理
+  if (newDecade > prevDecade && nL >= 120 && nL < 200) {
+    const milestoneLevel = newDecade * 10;
     try {
       const channel = await guild.channels.fetch(REPORT_CHANNEL_ID).catch(() => null);
       if (channel?.isTextBased()) {
-        const is200 = milestoneLevel === 200 || nL >= 200;
         const publicEmbed = new EmbedBuilder()
-          .setColor(is200 ? 0xF1C40F : 0xE67E22)
-          .setTitle(is200 ? '👑【全伺服器賀喜】頂點傳奇達成！Lv 200 典獄長誕生！' : '🎉【公會榮耀里程碑】等級重大突破！')
+          .setColor(0xE67E22)
+          .setTitle('🎉【榮耀里程碑】等級重大突破！')
           .setDescription(`冒險家 <@${user.id}>（\`${mainIgn}\`）達成 **Lv.${milestoneLevel} ${job}** 壯舉！（目前已達 Lv.${nL}）\n全體成員為這份堅持與熱血喝采！🔥`)
           .setTimestamp();
 
-        await channel.send({
-          content: is200 ? '🎊 @everyone 傳奇現世！' : undefined,
-          embeds: [publicEmbed]
-        });
+        await channel.send({ embeds: [publicEmbed] });
       }
     } catch (e) { console.error('發送升級祝賀失敗:', e); }
   }
@@ -643,7 +642,7 @@ function buildRegisterPanelEmbed() {
     .setColor(0x57F287)
     .setTitle('📝【冒險家名冊登記 / 更新中心】')
     .setDescription(
-      `歡迎加入冒險公會！這裡是**名冊自助中心** —— 下面每一顆按鈕都只會動到**你自己**的資料。\n\n` +
+      `歡迎來到冒險者名冊！這裡是**名冊自助中心** —— 下面每一顆按鈕都只會動到**你自己**的資料。\n\n` +
       `📝 **報到 / 更新名冊** —— 第一次來、或要加分身小號\n` +
       `🪪 **我的名片** —— 看自己的資料，裡面還能管分身、看突襲進度\n` +
       `🆙 **更新等級** —— 升級了就來按，所有角色一次改完\n` +
@@ -1033,9 +1032,10 @@ const commands = [
         { name: '📌 張貼公開的「報到登記面板」到本頻道', value: 'ADMIN_POST_REGISTER' },
         { name: '⚔️ 查看全體成員的突襲王進度', value: 'ADMIN_RAID_OVERVIEW' },
         { name: '🩺 一鍵修正超出範圍的等級 (夾回 1~200)', value: 'ADMIN_FIX_LEVELS' },
-        { name: '🏷️ 一鍵重排全公會的伺服器暱稱 (綽號[等級_職業])', value: 'ADMIN_RESYNC_NICKS' },
+        { name: '🏷️ 一鍵重排全部伺服器暱稱 (綽號[等級_職業])', value: 'ADMIN_RESYNC_NICKS' },
         { name: '🔎 張貼「暱稱補填」面板＋列出暱稱不對的人', value: 'ADMIN_POST_NICK_FIX' },
-        { name: '📢 管理自動廣播（查看／開關／改時間／新增／刪除）', value: 'ADMIN_BROADCASTS' }
+        { name: '📢 管理自動廣播（查看／開關／改時間／新增／刪除）', value: 'ADMIN_BROADCASTS' },
+        { name: '🏅 預覽 199／200 卡（發到測試頻道，不通知任何人）', value: 'ADMIN_LV199_PREVIEW' }
       )
     )
     .addUserOption(o => o.setName('對象成員').setDescription('代填名冊時選擇對象成員 (@成員)').setRequired(false))
@@ -1153,6 +1153,10 @@ client.once(Events.ClientReady, async () => {
   // 公開廣播（199 倒數、週一突襲、週二名冊、每晚突襲提醒＋自訂廣播）
   // 已改成由 initBroadcasts() 依 Firestore 設定排程，管理員可用「📢 管理自動廣播」開關、改時間、新增、刪除。
   await initBroadcasts();
+
+  // 200 登頂卡沒送成功的，啟動時與每 10 分鐘補發
+  lvRetrySummits();
+  cron.schedule('*/10 * * * *', lvRetrySummits);
 
   // 每分鐘：熱門地圖排隊的換班提醒、30 分鐘預告、空格求援
   cron.schedule('* * * * *', async () => {
@@ -1638,10 +1642,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
               `5. 📌 **張貼公開的報到登記面板** (\`/管理員功能 模式:張貼報到面板\`)\n` +
               `6. ⚔️ **查看全體突襲王進度** (\`/管理員功能 模式:全體突襲進度\`)\n` +
               `7. 🩺 **一鍵修正超出範圍的等級** (\`/管理員功能 模式:一鍵修正等級\`)\n` +
-              `8. 🏷️ **一鍵重排全公會伺服器暱稱** —— 照名冊把每個人的暱稱重新套成 \`綽號[等級_職業]\`，改不動的會列出原因\n` +
+              `8. 🏷️ **一鍵重排全部伺服器暱稱** —— 照名冊把每個人的暱稱重新套成 \`綽號[等級_職業]\`，改不動的會列出原因\n` +
               `9. 🔎 **張貼暱稱補填面板** —— 公開貼一個按鈕讓成員自己填綽號，並私下列出暱稱不對的人\n` +
               `10. 📢 **管理自動廣播** —— 查看所有自動廣播，開關、改時間與頻道、新增自訂廣播、刪除自訂廣播\n` +
-              `11. 🚪 **強制刪除揪團 / 廢除賭局**`
+              `11. 🚪 **強制刪除揪團 / 廢除賭局**\n` +
+              `12. 🏅 **預覽 199／200 卡** —— 示意卡片發到測試頻道，不通知任何人、不寫資料`
             );
           return await interaction.reply({ embeds: [helpEmbed], flags: MessageFlags.Ephemeral });
         }
@@ -1771,6 +1776,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return await interaction.editReply({ embeds: [embed] });
         }
 
+        if (mode === 'ADMIN_LV199_PREVIEW') {
+          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+          const images = await lvSendPreview(interaction.user.id);
+          return await interaction.editReply(images
+            ? `✅ 已把 ${images} 張示意卡發到 <#${LV_TEST_CHANNEL_ID}>。`
+            : `⚠️ 畫圖功能沒有啟用，只發了文字版到 <#${LV_TEST_CHANNEL_ID}>。原因請看主機紀錄的「LV199」。`);
+        }
+
         if (mode === 'ADMIN_BROADCASTS') {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           await initBroadcasts();       // 重新讀設定，面板看到的一定是最新的
@@ -1830,7 +1843,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             + section('暱稱是空白（從沒被設定過）', blank)
             + section('暱稱跟名冊不一致', wrong)
             + section('名冊資料不完整，組不出暱稱', noNick)
-            + '\n\n💡 想直接強制改回去，用「🏷️ 一鍵重排全公會的伺服器暱稱」；它用的是名冊裡的綽號，綽號是帳號名的人會被改成帳號名，所以建議先讓大家按面板填綽號。';
+            + '\n\n💡 想直接強制改回去，用「🏷️ 一鍵重排全部伺服器暱稱」；它用的是名冊裡的綽號，綽號是帳號名的人會被改成帳號名，所以建議先讓大家按面板填綽號。';
           if (out.length > 1900) out = out.slice(0, 1880) + '\n…（太長已截斷）';
           return await interaction.editReply(out);
         }
@@ -1927,7 +1940,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           .setColor(0x3498DB)
           .setTitle('🗺️【地圖｜接圖排隊】')
           .setDescription(
-            '**🗺️ 放圖** — 你要離開了，把目前的圖交接給公會的人\n'
+            '**🗺️ 放圖** — 你要離開了，把目前的圖交接給下一位\n'
             + '**🗓️ 熱門地圖排隊** — 開一張輪流接圖的排隊表，大家自己認領時段\n'
             + `${PANEL_DIV}\n*選一個，接著填資料。*`
           );
@@ -1956,6 +1969,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // ----------------------------------------
     if (interaction.isButton()) {
       const customId = interaction.customId;
+
+      if (customId.startsWith('lv199_')) return await lvHandleButton(interaction);
 
       // 2. 報到精靈
       // 📢 自動廣播管理（僅超級管理員）
@@ -2170,20 +2185,27 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const validSubs = dedupeSubs(rawSubs, mainIgn);
         const dedupedCount = rawSubs.length - validSubs.length;
 
+        let lvResult = null;
         if (db) {
           invalidateProfile(targetUid);
           // 一定要 merge：不加的話整份文件被換掉，payload 沒列到的欄位全部蒸發
-          // （raid 突襲進度、reach199At 199 倒數起算時間）。而週二廣播每週叫大家
-          // 重新報到，等於每週幫全公會把進度歸零。
-          await db.collection('member_profiles').doc(targetUid).set({
-            userId: targetUid,
-            nickname,
-            mainIgn, mainJob, mainLevel,
-            subs: validSubs,
-            isRetired: !!session.isRetired,
-            timestamp: admin.firestore.FieldValue.serverTimestamp()
-          }, { merge: true });
-
+          // （raid 突襲進度、199 里程碑紀錄）。而週二廣播每週叫大家
+          // 重新報到，等於每週幫全部成員把進度歸零。
+          try {
+            lvResult = await lvWriteWithTransition(targetUid, {
+              userId: targetUid,
+              nickname,
+              mainIgn, mainJob, mainLevel,
+              subs: validSubs,
+              isRetired: !!session.isRetired,
+              timestamp: admin.firestore.FieldValue.serverTimestamp()
+            }, (before) => lv199Transition(before, { mainIgn, mainJob, mainLevel }, Date.now()));
+          } catch (e) {
+            // 報到表單還留著，直接再按一次就好；同一份資料重寫不會重複建檔
+            console.error(`報到寫入失敗（${targetUid}）：`, e.message);
+            return interaction.editReply('⚠️ 資料庫這次沒回應，名冊可能還沒存檔。稍後再按一次「完成」，重複送出不會重複建檔。');
+          }
+          lv199AfterWrite(targetUid, lvResult);
         }
 
         // 先改名再加身分組：順序反過來的話，剛加上的職業身分組如果排在機器人上面，
@@ -4293,6 +4315,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isModalSubmit()) {
       const customId = interaction.customId;
 
+      if (customId.startsWith('lv199_expm_')) return await lvHandleExpModal(interaction);
+
       // 📢 自動廣播：新增、改排程、改內容。三張表單共用同一套驗證，任何一項看不懂就整張退回、什麼都不寫。
       if (customId === 'modal_bc_add' || customId.startsWith('modal_bc_sched_') || customId.startsWith('modal_bc_text_')) {
         if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
@@ -5122,14 +5146,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const payload = { userId: targetUid, subs: dedupeSubs(subs, profile.mainIgn) };
         if (mainNewLevel !== null) {
           payload.mainLevel = mainNewLevel;
-          if (mainNewLevel === '199' && String(prevMainLevel) !== '199') {
-            payload.reach199At = admin.firestore.FieldValue.serverTimestamp();
-          } else if (mainNewLevel !== '199') {
-            payload.reach199At = null;
+          let lvResult;
+          try {
+            lvResult = await lvWriteWithTransition(targetUid, payload, (before) => lv199Transition(before, {
+              mainIgn: before.mainIgn || profile.mainIgn, mainJob: before.mainJob || profile.mainJob, mainLevel: mainNewLevel
+            }, Date.now()));
+          } catch (e) {
+            console.error(`等級更新寫入失敗（${targetUid}）：`, e.message);
+            return interaction.editReply('⚠️ 資料庫這次沒回應，等級可能還沒存檔。稍後打開名片確認。');
           }
+          Object.assign(payload, lvResult.patch);
+          lv199AfterWrite(targetUid, lvResult);
+        } else {
+          await db.collection('member_profiles').doc(targetUid).set(payload, { merge: true });
+          invalidateProfile(targetUid);
         }
-        await db.collection('member_profiles').doc(targetUid).set(payload, { merge: true });
-        invalidateProfile(targetUid);
 
         const merged = { ...profile, ...payload, subs };
         await syncMemberRoles(interaction.guild, targetUid, merged);
@@ -5308,9 +5339,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           payload.subs = subs;
         }
 
-        // merge 一定要加：不加的話整份文件被換掉，突襲進度那些沒列到的欄位會蒸發
-        await db.collection('member_profiles').doc(targetUid).set(payload, { merge: true });
-        invalidateProfile(targetUid);
+        // merge 一定要加：不加的話整份文件被換掉，突襲進度那些沒列到的欄位會蒸發。
+        // 改本尊名稱時，199／200 的紀錄要跟著改名
+        await lvWriteWithTransition(targetUid, payload, (before) => ({ patch: idx === -1 ? lv199Rename(before, hit.ign, newIgn) : {} }));
 
         return await interaction.editReply(
           `✅ 已改名：\`${codeSafe(hit.ign)}\` ➔ \`${codeSafe(newIgn)}\`（${hit.isMain ? '本尊' : '分身'}　${hit.job} Lv.${hit.level}，職業與等級沒有變動）`
@@ -7084,6 +7115,738 @@ async function buildCharSelectRowForUser(targetUid, operatorId) {
   );
 }
 
+// ===================== 199 巔峰試煉／200 登頂儀式 =====================
+// 資料：member_profiles.lv199（綁本尊角色的起算日、已發週數、經驗值、加油數）、lv200（慶祝過／待發）；
+//       lv199_cards/<訊息id>_<userId> 記每張卡片，按鈕與重畫都靠它。
+// 發卡一律走頻道路徑（不走互動回覆），回覆卡住也不影響。
+const LV_CARDS = 'lv199_cards';
+const LV_TEST_CHANNEL_ID = '1540036941662126270';
+const LV_CLAIM_MS = 120000;       // 發卡佔位：避免排程、立即發送、部署重疊的兩個實例重複發
+const LV_PER_MESSAGE = 5;         // Discord 一則訊息最多 5 排按鈕
+
+// ── LV199 純邏輯 ──
+const lvKey = (s) => String(s || '').trim().toLowerCase();
+const lv199Day = (startMs, nowMs) => Math.floor((nowMs + TPE_OFFSET_MS) / 86400000) - Math.floor((startMs + TPE_OFFSET_MS) / 86400000) + 1;
+const lv199Week = (day) => Math.max(0, Math.floor((day - 1) / 7));
+const lv199Tier = (week) => (week >= 8 ? 'gold' : week >= 4 ? 'silver' : 'bronze');
+
+function lv199ParseExp(raw) {
+  const m = String(raw ?? '').match(/^\s*(\d{1,2}(?:\.\d{1,2})?)\s*[%％]?\s*$/);
+  return m ? Number(m[1]) : null;
+}
+
+// 字型畫不出的符號（表情、特殊圖案）直接略過，不能畫成方塊
+function lv199CleanText(s) {
+  return String(s ?? '')
+    .replace(/[^\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Bopomofo}\x20-\x7E·‐-‧　-〿ー＀-･]/gu, '')
+    .trim();
+}
+
+// 回傳綁定目前本尊的 199 狀態；沒有或換了角色就新建（舊欄位 reach199At 當起算日）
+function lv199State(profile, nowMs) {
+  const cur = profile.lv199;
+  if (cur && lvKey(cur.ign) === lvKey(profile.mainIgn)) return cur;
+  const legacy = profile.reach199At?.toMillis?.();
+  return {
+    ign: profile.mainIgn || '', start: legacy || nowMs, sentWeek: -1, claimAt: null,
+    exp: null, expWeek: null, prevExp: null, prevWeek: null, cheers: 0
+  };
+}
+
+function lv199ApplyExp(state, exp, week) {
+  const next = { ...state, exp, expWeek: week };
+  if (state.expWeek != null && state.expWeek < week) { next.prevExp = state.exp; next.prevWeek = state.expWeek; }
+  return next;
+}
+
+// 本尊等級寫入前呼叫。patch 併進同一次 merge 寫入；arrived＝剛變成 199；summit＝要慶祝 200
+function lv199Transition(prev, next, nowMs) {
+  const k = lvKey(next.mainIgn);
+  const level = parseInt(next.mainLevel) || 0;
+  const sameMain = !!prev.mainIgn && lvKey(prev.mainIgn) === k;
+  const recorded = parseInt(sameMain ? prev.mainLevel : (prev.subs || []).find(s => lvKey(s?.ign) === k)?.level) || 0;
+  const done = [...(prev.lv200?.done || [])];
+  let pending = prev.lv200?.pending || null;
+  let changed200 = false, summit = false, arrived = false;
+  const patch = {};
+
+  // 名冊上本來就 200（且不是正在等發卡）的角色視為慶祝過，之後改低再改回也不發
+  const markDone = (ign) => {
+    if (ign && lvKey(pending?.ign) !== ign && !done.includes(ign)) { done.push(ign); changed200 = true; }
+  };
+  if (parseInt(prev.mainLevel) >= 200) markDone(lvKey(prev.mainIgn));
+  if (recorded >= 200) markDone(k);
+
+  // 還沒發出去就改回 200 以下：當作填錯，取消
+  if (pending && lvKey(pending.ign) === k && level < 200) { pending = null; changed200 = true; }
+
+  const base = { mainIgn: next.mainIgn, lv199: prev.lv199, reach199At: sameMain && recorded === 199 ? prev.reach199At : null };
+
+  if (level >= 200 && recorded > 0 && recorded < 200 && !done.includes(k) && lvKey(pending?.ign) !== k) {
+    const tracked = (prev.lv199 && lvKey(prev.lv199.ign) === k) || base.reach199At ? lv199State(base, nowMs) : null;
+    const days = tracked ? lv199Day(tracked.start, nowMs) : null;
+    pending = {
+      ign: next.mainIgn, job: next.mainJob || '冒險家', at: nowMs, claimAt: null,
+      days, weeks: days == null ? null : lv199Week(days), cheers: tracked?.cheers || 0
+    };
+    changed200 = true; summit = true;
+  }
+
+  if (level === 199) {
+    if (!(prev.lv199 && lvKey(prev.lv199.ign) === k)) {
+      patch.lv199 = lv199State(base, nowMs);
+      patch.reach199At = null;
+      arrived = !(sameMain && recorded === 199);
+    }
+  } else if (level < 199 && (prev.lv199 || prev.reach199At)) {
+    patch.lv199 = null;
+    patch.reach199At = null;
+  }
+
+  if (changed200) patch.lv200 = { done, pending, hasPending: !!pending };
+  return { patch, arrived, summit };
+}
+
+// 改本尊角色名時沿用起算日與慶祝紀錄
+function lv199Rename(profile, oldIgn, newIgn) {
+  const patch = {};
+  if (profile.lv199 && lvKey(profile.lv199.ign) === lvKey(oldIgn)) patch.lv199 = { ...profile.lv199, ign: newIgn };
+  const rec = profile.lv200;
+  if (rec) {
+    const done = [...(rec.done || [])];
+    if (done.includes(lvKey(oldIgn))) done.push(lvKey(newIgn));
+    const pending = rec.pending && lvKey(rec.pending.ign) === lvKey(oldIgn) ? { ...rec.pending, ign: newIgn } : (rec.pending || null);
+    patch.lv200 = { done, pending, hasPending: !!pending };
+  }
+  return patch;
+}
+// ── LV199 純邏輯結束 ──
+
+// 讀名冊、判定、寫入放在同一個交易：兩個送出同時到（或部署重疊）時，後到的會看到前一個寫完的結果
+async function lvWriteWithTransition(userId, payload, decide) {
+  const ref = db.collection('member_profiles').doc(userId);
+  const result = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const decided = decide(snap.exists ? snap.data() : {});
+    tx.set(ref, { ...payload, ...decided.patch }, { merge: true });
+    return decided;
+  });
+  invalidateProfile(userId);
+  return result;
+}
+
+// 這次開機已經送出去的卡：記錄寫不進資料庫時，之後只補記錄、不重發
+const lvDelivered = new Set();
+const lvInFlight = new Set();
+
+// 卡已經送出，記錄一定要盡量寫進去
+async function lvPersist(write) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await write(); }
+    catch (e) {
+      if (attempt >= 3) throw e;
+      await sleep(500 * attempt);
+    }
+  }
+}
+
+// ── 繪圖 ──
+// 套件或字型載不進來時機器人照常運作，卡片改成文字版
+let lvCanvas = null;
+try {
+  const lib = require('@napi-rs/canvas');
+  const fontFile = path.join(__dirname, 'assets', 'NotoSansTC.ttf');
+  if (!fs.existsSync(fontFile) || !lib.GlobalFonts.registerFromPath(fontFile, 'LvFont')) throw new Error('字型載入失敗');
+  lvCanvas = lib;
+} catch (e) {
+  console.error('LV199 畫圖功能停用，卡片改發文字版：', e.message);
+}
+
+const LV_TIERS = {
+  bronze: { name: '銅', hi: '#ffdcb8', mid: '#cd8650', lo: '#6e3f1f', color: 0xCD8650 },
+  silver: { name: '銀', hi: '#ffffff', mid: '#b9c6d8', lo: '#5d6b82', color: 0xB9C6D8 },
+  gold: { name: '金', hi: '#fff4bf', mid: '#e9b63c', lo: '#835a0c', color: 0xE9B63C }
+};
+
+function lvText(ctx, str, x, y, { size, weight = 500, color = '#fff', align = 'left', max, spacing = 0, glow } = {}) {
+  ctx.save();
+  ctx.letterSpacing = `${spacing}px`;
+  let s = size;
+  ctx.font = `${weight} ${s}px LvFont`;
+  while (max && ctx.measureText(str).width > max && s > 14) ctx.font = `${weight} ${--s}px LvFont`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'alphabetic';
+  if (glow) { ctx.shadowColor = glow; ctx.shadowBlur = 24; }
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y, max);
+  ctx.restore();
+}
+function lvMetal(ctx, x0, y0, x1, y1, t) {
+  const g = ctx.createLinearGradient(x0, y0, x1, y1);
+  g.addColorStop(0, t.hi); g.addColorStop(0.35, t.mid); g.addColorStop(0.55, t.lo);
+  g.addColorStop(0.78, t.mid); g.addColorStop(1, t.hi);
+  return g;
+}
+function lvCircle(ctx, x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); }
+function lvRoundRect(ctx, x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+function lvRays(ctx, x, y, r, n, color) {
+  ctx.save(); ctx.translate(x, y); ctx.fillStyle = color;
+  for (let i = 0; i < n; i++) {
+    ctx.rotate((Math.PI * 2) / n);
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(r, -r * 0.045); ctx.lineTo(r, r * 0.045); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+}
+function lvStar(ctx, x, y, r, fill) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = -Math.PI / 2 + (i * Math.PI) / 5, rr = i % 2 ? r * 0.45 : r;
+    ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+}
+function lvRibbon(ctx, x, y, w, len, c1, c2) {
+  for (const dir of [-1, 1]) {
+    ctx.save(); ctx.translate(x + dir * w * 0.55, y); ctx.rotate(-dir * 0.32);
+    ctx.beginPath(); ctx.moveTo(-w / 2, 0); ctx.lineTo(w / 2, 0); ctx.lineTo(w / 2, len);
+    ctx.lineTo(0, len - w * 0.45); ctx.lineTo(-w / 2, len); ctx.closePath();
+    ctx.fillStyle = c1; ctx.fill();
+    ctx.fillStyle = c2; ctx.fillRect(-w * 0.12, 0, w * 0.24, len - w * 0.55);
+    ctx.restore();
+  }
+}
+function lvScallop(ctx, x, y, r, teeth, t) {
+  ctx.beginPath();
+  for (let i = 0; i <= teeth * 2; i++) {
+    const a = (i * Math.PI) / teeth, rr = i % 2 ? r * 0.94 : r;
+    ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fillStyle = lvMetal(ctx, x - r, y - r, x + r, y + r, t); ctx.fill();
+}
+async function lvFace(ctx, buf, name, x, y, r) {
+  const img = buf ? await lvCanvas.loadImage(buf).catch(() => null) : null;
+  ctx.save(); lvCircle(ctx, x, y, r); ctx.clip();
+  if (img) ctx.drawImage(img, x - r, y - r, r * 2, r * 2);
+  else {
+    ctx.fillStyle = '#26314d'; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+    lvText(ctx, Array.from(lv199CleanText(name) || '?')[0], x, y + r * 0.34, { size: r, weight: 800, align: 'center' });
+  }
+  ctx.restore();
+}
+
+// 週里程碑：橫式藍底
+async function lvDrawWeekly({ ign, job, week, day, exp, delta }, avatarBuf) {
+  const W = 1000, H = 460, canvas = lvCanvas.createCanvas(W, H), ctx = canvas.getContext('2d');
+  const t = LV_TIERS[lv199Tier(week)];
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, '#0b1230'); bg.addColorStop(0.55, '#152a63'); bg.addColorStop(1, '#0c1a3d');
+  const mx = 205, my = 205;
+  lvRoundRect(ctx, 0, 0, W, H, 28); ctx.fillStyle = bg; ctx.fill();
+  ctx.save(); ctx.clip(); lvRays(ctx, mx, my, 520, 24, 'rgba(140,180,255,0.07)'); ctx.restore();
+  lvRoundRect(ctx, 12, 12, W - 24, H - 24, 20); ctx.strokeStyle = 'rgba(150,185,255,0.35)'; ctx.lineWidth = 2; ctx.stroke();
+
+  lvRibbon(ctx, mx, my + 70, 66, 165, '#2f55c4', '#dfe8ff');
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.5)'; ctx.shadowBlur = 22; ctx.shadowOffsetY = 8;
+  lvScallop(ctx, mx, my, 148, 36, t); ctx.restore();
+  lvCircle(ctx, mx, my, 128); ctx.fillStyle = '#101a3a'; ctx.fill();
+  lvCircle(ctx, mx, my, 121); ctx.fillStyle = lvMetal(ctx, mx + 120, my - 120, mx - 120, my + 120, t); ctx.fill();
+  await lvFace(ctx, avatarBuf, ign, mx, my, 108);
+  lvRoundRect(ctx, mx - 78, my + 118, 156, 46, 23); ctx.fillStyle = lvMetal(ctx, mx - 78, my + 118, mx + 78, my + 164, t); ctx.fill();
+  lvRoundRect(ctx, mx - 71, my + 124, 142, 34, 17); ctx.fillStyle = '#101a3a'; ctx.fill();
+  lvText(ctx, `${t.name}勳章`, mx, my + 149, { size: 22, weight: 700, color: t.hi, align: 'center', spacing: 3 });
+
+  const X = 420;
+  lvText(ctx, '巔 峰 試 煉', X, 82, { size: 22, color: '#9db8ff', spacing: 4 });
+  lvText(ctx, week === 0 ? '抵達 LV.199' : `第 ${week} 週里程碑`, X, 146, { size: 54, weight: 900, color: t.hi, max: 530 });
+  lvText(ctx, lv199CleanText(ign) || '冒險者', X, 214, { size: 40, weight: 800, max: 530 });
+  lvText(ctx, `${lv199CleanText(job)}　·　LV.199　·　第 ${day} 天`, X, 256, { size: 22, color: '#b8c7ee', max: 530 });
+
+  if (exp != null) {
+    lvText(ctx, '最後一哩', X, 320, { size: 20, color: '#9db8ff' });
+    lvText(ctx, `${exp.toFixed(2)}%`, X + 530, 322, { size: 34, weight: 800, align: 'right' });
+    lvRoundRect(ctx, X, 338, 530, 22, 11); ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fill();
+    const w = Math.max(22, (530 * exp) / 100);
+    const bar = ctx.createLinearGradient(X, 0, X + w, 0);
+    bar.addColorStop(0, '#3f7bff'); bar.addColorStop(1, '#8ff0ff');
+    lvRoundRect(ctx, X, 338, w, 22, 11); ctx.fillStyle = bar; ctx.fill();
+    lvText(ctx, '每一格經驗，都算數。', X, 394, { size: 22, color: '#dbe5ff' });
+    if (delta != null) {
+      lvText(ctx, `本週 ${delta >= 0 ? '+' : ''}${delta.toFixed(2)}%`, X + 530, 394, { size: 22, weight: 700, color: delta >= 0 ? '#8ff0c0' : '#ffb4a8', align: 'right' });
+    }
+  } else {
+    lvRoundRect(ctx, X, 308, 530, 90, 16); ctx.fillStyle = 'rgba(255,255,255,0.07)'; ctx.fill();
+    lvText(ctx, week === 0 ? '最後一哩路，大家一起走。' : '每一週的堅持，都值得一枚勳章。', X + 265, 363, { size: 26, weight: 600, color: '#dbe5ff', align: 'center', max: 490 });
+  }
+  return canvas.encode('png');
+}
+
+function lvCrown(ctx, x, y, s, t) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(s, s);
+  ctx.shadowColor = 'rgba(255,200,60,0.8)'; ctx.shadowBlur = 30;
+  ctx.beginPath();
+  ctx.moveTo(-90, 40); ctx.lineTo(-108, -48); ctx.lineTo(-52, -8); ctx.lineTo(0, -78);
+  ctx.lineTo(52, -8); ctx.lineTo(108, -48); ctx.lineTo(90, 40); ctx.closePath();
+  ctx.fillStyle = lvMetal(ctx, -100, -70, 100, 60, t); ctx.fill();
+  ctx.shadowBlur = 0;
+  lvRoundRect(ctx, -94, 44, 188, 24, 8); ctx.fill();
+  for (const [px, py] of [[-108, -54], [0, -86], [108, -54]]) { lvCircle(ctx, px, py, 12); ctx.fill(); }
+  for (const [px, col] of [[-50, '#4fb8ff'], [0, '#ff4f6d'], [50, '#4fb8ff']]) { lvCircle(ctx, px, 56, 7.5); ctx.fillStyle = col; ctx.fill(); }
+  lvCircle(ctx, 0, -6, 13); ctx.fillStyle = '#ff4f6d'; ctx.fill();
+  ctx.restore();
+}
+function lvLaurel(ctx, x, y, r, t) {
+  const leaf = (px, py, angle, len, fill) => {
+    ctx.save(); ctx.translate(px, py); ctx.rotate(angle);
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(len * 0.5, -len * 0.38, len, 0);
+    ctx.quadraticCurveTo(len * 0.5, len * 0.38, 0, 0); ctx.fillStyle = fill; ctx.fill(); ctx.restore();
+  };
+  for (const dir of [-1, 1]) {
+    for (let i = 0; i < 9; i++) {
+      const th = Math.PI / 2 + dir * (0.66 + i * 0.218);
+      const px = x + Math.cos(th) * r, py = y + Math.sin(th) * r;
+      const along = th + dir * Math.PI / 2;
+      const fill = lvMetal(ctx, px - 30, py - 30, px + 30, py + 30, t);
+      leaf(px, py, along - 0.55, 50 - i * 2, fill);
+      leaf(px, py, along + 0.55, 50 - i * 2, fill);
+    }
+  }
+}
+
+// 200 登頂：直式金色大卡
+async function lvDrawSummit({ ign, job, days, weeks, cheers, at }, avatarBuf) {
+  const W = 1000, H = 1370, canvas = lvCanvas.createCanvas(W, H), ctx = canvas.getContext('2d');
+  const t = LV_TIERS.gold, cx = W / 2, my = 520;
+  const bg = ctx.createRadialGradient(cx, my, 60, cx, my, 950);
+  bg.addColorStop(0, '#5a3d0a'); bg.addColorStop(0.4, '#241705'); bg.addColorStop(1, '#070503');
+  lvRoundRect(ctx, 0, 0, W, H, 36); ctx.fillStyle = bg; ctx.fill();
+  ctx.save(); ctx.clip();
+  lvRays(ctx, cx, my, 1100, 36, 'rgba(255,205,90,0.085)');
+  let seed = 987654321; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 20; i++) rnd();
+  for (let i = 0; i < 90; i++) {
+    const x = 50 + rnd() * (W - 100), y = 50 + rnd() * (H - 100);
+    if (Math.hypot(x - cx, y - my) < 310 || (y > 860 && Math.abs(x - cx) < 390)) continue;
+    if (i % 3 === 0) lvStar(ctx, x, y, 5 + rnd() * 9, 'rgba(255,228,140,0.85)');
+    else { lvCircle(ctx, x, y, 1.5 + rnd() * 3); ctx.fillStyle = 'rgba(255,222,130,0.6)'; ctx.fill(); }
+  }
+  ctx.restore();
+  for (const [inset, lw] of [[18, 10], [40, 3]]) {
+    lvRoundRect(ctx, inset, inset, W - inset * 2, H - inset * 2, 30 - inset / 4);
+    ctx.strokeStyle = lvMetal(ctx, 0, 0, W, H, t); ctx.lineWidth = lw; ctx.stroke();
+  }
+  for (const [x, y] of [[40, 40], [W - 40, 40], [40, H - 40], [W - 40, H - 40]]) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(Math.PI / 4); ctx.fillStyle = lvMetal(ctx, -18, -18, 18, 18, t);
+    ctx.fillRect(-18, -18, 36, 36); ctx.restore();
+  }
+
+  lvText(ctx, '登 頂 傳 說', cx, 122, { size: 30, color: '#ffdf8a', align: 'center', spacing: 10 });
+  lvLaurel(ctx, cx, my, 272, t);
+  lvRibbon(ctx, cx, my + 175, 86, 130, '#8d1224', '#f6cf6a');
+  ctx.save(); ctx.shadowColor = 'rgba(255,190,50,0.75)'; ctx.shadowBlur = 60;
+  lvScallop(ctx, cx, my, 228, 48, t); ctx.restore();
+  lvCircle(ctx, cx, my, 202); ctx.fillStyle = '#1b1104'; ctx.fill();
+  lvCircle(ctx, cx, my, 193); ctx.fillStyle = lvMetal(ctx, cx + 190, my - 190, cx - 190, my + 190, t); ctx.fill();
+  lvCircle(ctx, cx, my, 176); ctx.fillStyle = '#1b1104'; ctx.fill();
+  await lvFace(ctx, avatarBuf, ign, cx, my, 168);
+  lvCrown(ctx, cx, 236, 1.05, t);
+  lvStar(ctx, cx - 190, 220, 17, t.hi); lvStar(ctx, cx + 190, 220, 17, t.hi);
+
+  const big = ctx.createLinearGradient(0, 830, 0, 950);
+  big.addColorStop(0, '#fffbe6'); big.addColorStop(0.5, '#ffd564'); big.addColorStop(1, '#b97f12');
+  lvText(ctx, 'LV.200', cx, 940, { size: 132, weight: 900, color: big, align: 'center', glow: 'rgba(255,190,50,0.9)' });
+  lvText(ctx, '典獄長至尊勳章', cx, 1016, { size: 48, weight: 800, color: '#ffe9a8', align: 'center', spacing: 8 });
+  ctx.fillStyle = lvMetal(ctx, 250, 0, 750, 0, t); ctx.fillRect(250, 1045, 500, 3); lvStar(ctx, cx, 1046, 15, t.hi);
+  lvText(ctx, lv199CleanText(ign) || '冒險者', cx, 1124, { size: 54, weight: 900, align: 'center', max: 780 });
+  lvText(ctx, lv199CleanText(job), cx, 1168, { size: 26, color: '#e6cf9a', align: 'center', max: 780 });
+
+  const stats = [];
+  if (days != null) stats.push(['最後一哩', `${days} 天`], ['里程碑', `${weeks} 週`]);
+  stats.push(['收到加油', `${cheers} 次`]);
+  const bw = 230, gap = 24, total = stats.length * bw + (stats.length - 1) * gap;
+  stats.forEach(([k, v], i) => {
+    const x = cx - total / 2 + i * (bw + gap);
+    lvRoundRect(ctx, x, 1192, bw, 94, 18); ctx.fillStyle = 'rgba(255,215,110,0.09)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(255,215,110,0.45)'; ctx.lineWidth = 2; ctx.stroke();
+    lvText(ctx, k, x + bw / 2, 1226, { size: 20, color: '#e6cf9a', align: 'center' });
+    lvText(ctx, v, x + bw / 2, 1268, { size: 34, weight: 800, color: '#fff3c9', align: 'center', max: bw - 20 });
+  });
+  lvText(ctx, `${lvDateText(at)}　登頂`, cx, 1317, { size: 19, color: '#b89c63', align: 'center', spacing: 3 });
+  return canvas.encode('png');
+}
+
+function lvDateText(ms) {
+  const d = new Date(ms + TPE_OFFSET_MS);
+  return `${d.getUTCFullYear()}.${String(d.getUTCMonth() + 1).padStart(2, '0')}.${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+async function lvAvatar(userId) {
+  try {
+    const user = await client.users.fetch(userId);
+    const res = await fetch(user.displayAvatarURL({ extension: 'png', size: 256 }), { signal: AbortSignal.timeout(5000) });
+    return res.ok ? Buffer.from(await res.arrayBuffer()) : null;
+  } catch (e) {
+    console.warn(`LV199 頭貼抓取失敗（${userId}）：`, e.message);
+    return null;
+  }
+}
+
+// ── 組訊息 ──
+function lvTextEmbed(card) {
+  if (card.kind === 'summit') {
+    return new EmbedBuilder().setColor(0xF1C40F).setTitle('👑 登頂傳說・典獄長至尊勳章')
+      .setDescription(`<@${card.uid}>　**${mdSafe(card.ign)}**　${card.job}\n達成 **Lv.200**！`
+        + (card.days != null ? `\n最後一哩 ${card.days} 天・${card.weeks} 週` : '') + `\n收到加油 ${card.cheers} 次`);
+  }
+  return new EmbedBuilder().setColor(LV_TIERS[lv199Tier(card.week)].color)
+    .setTitle(card.week === 0 ? '🏔️ 巔峰試煉・抵達 LV.199' : `🏅 巔峰試煉・第 ${card.week} 週里程碑`)
+    .setDescription(`<@${card.uid}>　**${mdSafe(card.ign)}**　${card.job}\n第 ${card.day} 天`
+      + (card.exp != null ? `\n最後一哩 ${card.exp.toFixed(2)}%` : '')
+      + (card.delta != null ? `（本週 ${card.delta >= 0 ? '+' : ''}${card.delta.toFixed(2)}%）` : ''));
+}
+
+async function lvVisuals(cards) {
+  const embeds = [], files = [];
+  for (const card of cards) {      // 一張一張畫，免費主機記憶體有限
+    let png = null;
+    if (lvCanvas) {
+      try {
+        const avatar = await lvAvatar(card.uid);
+        png = card.kind === 'summit' ? await lvDrawSummit(card, avatar) : await lvDrawWeekly(card, avatar);
+      } catch (e) { console.error(`LV199 畫圖失敗（${card.uid}），改發文字卡：`, e.message); }
+    } else console.error(`LV199 畫圖功能停用（${card.uid}），改發文字卡`);
+    if (!png) { embeds.push(lvTextEmbed(card)); continue; }
+    const name = `lv_${card.uid}_${Date.now()}_${files.length}.png`;
+    files.push(new AttachmentBuilder(png, { name }));
+    embeds.push(new EmbedBuilder().setColor(card.kind === 'summit' ? 0xF1C40F : LV_TIERS[lv199Tier(card.week)].color).setImage(`attachment://${name}`));
+  }
+  return { embeds, files };
+}
+
+function lvRows(cards) {
+  return cards.map(card => {
+    const tag = cards.length > 1 ? `｜${card.ign}` : '';
+    const count = (card.by || []).length;
+    const row = new ActionRowBuilder();
+    if (card.kind === 'weekly') {
+      row.addComponents(new ButtonBuilder().setCustomId(`lv199_exp_${card.uid}`).setLabel(`填寫經驗值${tag}`.slice(0, 80)).setStyle(ButtonStyle.Primary));
+    }
+    row.addComponents(new ButtonBuilder().setCustomId(`lv199_cheer_${card.uid}`)
+      .setLabel(`${card.kind === 'summit' ? '獻上祝賀' : '一起加油'} ${count}${tag}`.slice(0, 80))
+      .setStyle(ButtonStyle.Success));
+    return row;
+  });
+}
+
+// 送出卡片並記下每一張。回傳 { ok, reason }
+async function lvSendCards(channelId, cards) {
+  try {
+    const channel = await client.channels.fetch(channelId);
+    if (!channel?.isTextBased()) throw new Error('找不到頻道');
+    const uids = cards.map(c => c.uid);
+    const mentions = uids.map(u => `<@${u}>`).join(' ');
+    const summit = cards[0].kind === 'summit';
+    const content = summit ? `🎊 @everyone 傳奇現世！${mentions} 登上 Lv.200！`
+      : cards.length > 1 ? `🏔️ 巔峰試煉里程碑！${mentions}`
+        : cards[0].week === 0 ? `🏔️ ${mentions} 抵達 LV.199，巔峰試煉開始！`
+          : `🏅 ${mentions} 巔峰試煉第 ${cards[0].week} 週里程碑！`;
+    const message = await channel.send({
+      content, ...(await lvVisuals(cards)), components: lvRows(cards),
+      allowedMentions: { parse: summit ? ['everyone'] : [], users: uids }
+    });
+    for (const [order, card] of cards.entries()) {
+      await db.collection(LV_CARDS).doc(`${message.id}_${card.uid}`)
+        .set({ ...card, messageId: message.id, channelId, order, by: [] })
+        .catch(e => console.error(`LV199 卡片紀錄寫入失敗（${card.uid}），按鈕會失效：`, e.message));
+    }
+    return { ok: true };
+  } catch (e) {
+    console.error('LV199 發卡失敗：', e.message);
+    return { ok: false, reason: e.message };
+  }
+}
+
+async function lvMessageCards(messageId) {
+  const snap = await db.collection(LV_CARDS).where('messageId', '==', messageId).get();
+  return snap.docs.map(d => d.data()).sort((a, b) => a.order - b.order);
+}
+
+// 按鈕數字或經驗值有變動後改原訊息（走頻道路徑）。同一則訊息的多張卡要整組重建，才不會弄丟別人的
+const lvRefreshQueue = new Map();
+// 同一則訊息一次只改一個：不然較慢的重畫會拿舊資料蓋掉較新的結果
+function lvRefreshMessage(messageId, redraw) {
+  const run = (lvRefreshQueue.get(messageId) || Promise.resolve()).catch(() => {}).then(() => lvApplyRefresh(messageId, redraw));
+  lvRefreshQueue.set(messageId, run);
+  run.catch(() => {}).then(() => { if (lvRefreshQueue.get(messageId) === run) lvRefreshQueue.delete(messageId); });
+  return run;
+}
+
+async function lvApplyRefresh(messageId, redraw) {
+  const cards = await lvMessageCards(messageId);
+  if (!cards.length) return;
+  const channel = await client.channels.fetch(cards[0].channelId);
+  const payload = { components: lvRows(cards) };
+  if (redraw) Object.assign(payload, await lvVisuals(cards), { attachments: [] });
+  await channel.messages.edit(messageId, payload);
+}
+
+// ── 週里程碑 ──
+// 佔位成功才回傳要發的卡。created＝這次才建立起算日（上線初期一起併成一則）
+async function lvClaimWeekly(userId) {
+  const ref = db.collection('member_profiles').doc(userId);
+  const result = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) return null;
+    const data = snap.data();
+    if (String(data.mainLevel) !== '199' || data.isRetired) return null;
+    const now = Date.now();
+    const state = lv199State(data, now);
+    const created = state !== data.lv199;
+    const day = lv199Day(state.start, now), week = lv199Week(day);
+    const due = state.sentWeek < week && !(state.claimAt && now - state.claimAt < LV_CLAIM_MS);
+    if (!due && !created) return null;
+    tx.set(ref, { lv199: { ...state, claimAt: due ? now : state.claimAt }, reach199At: null }, { merge: true });
+    if (!due) return null;
+    return {
+      created,
+      card: {
+        kind: 'weekly', uid: userId, ign: data.mainIgn || '', job: data.mainJob || '冒險家',
+        week, day, start: state.start, exp: state.exp ?? null, delta: null
+      }
+    };
+  });
+  invalidateProfile(userId);
+  return result;
+}
+
+async function lvFinishWeekly(card, ok) {
+  const ref = db.collection('member_profiles').doc(card.uid);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const state = snap.exists ? snap.data().lv199 : null;
+    if (!state || state.start !== card.start) return;
+    tx.set(ref, { lv199: { claimAt: null, ...(ok ? { sentWeek: card.week } : {}) } }, { merge: true });
+  });
+  invalidateProfile(card.uid);
+}
+
+async function lvDeliverWeekly(channelId, cards) {
+  const keyOf = (c) => `w|${c.uid}|${c.start}|${c.week}`;
+  const fresh = cards.filter(c => !lvDelivered.has(keyOf(c)));
+  const sent = fresh.length ? await lvSendCards(channelId, fresh) : { ok: true };
+  if (sent.ok) fresh.forEach(c => lvDelivered.add(keyOf(c)));
+  for (const card of cards) {
+    await lvPersist(() => lvFinishWeekly(card, lvDelivered.has(keyOf(card))))
+      .catch(e => console.error(`LV199 發送狀態寫入失敗（${card.uid}）：`, e.message));
+  }
+  return { ...sent, count: fresh.length };
+}
+
+async function lvIsHere(channel, userId) {
+  try { await channel.guild.members.fetch(userId); return true; }
+  catch (e) {
+    if (e.code !== 10007) console.error(`LV199 查成員失敗（${userId}），這次略過：`, e.message);
+    return false;
+  }
+}
+
+async function lvBcEntry() {
+  return BC_LIST.find(x => x.key === 'bc_199') || (await bcLoadAll()).list.find(x => x.key === 'bc_199');
+}
+
+// bc_199 的每日檢查：到期的人各補最新一週一張
+async function bcRun199(channelId) {
+  if (!db) return { ok: false, reason: '資料庫未連線' };
+  const target = channelId || REPORT_CHANNEL_ID;
+  // 只用 mainLevel 篩選：多帶 isRetired==false 會漏掉沒寫過這欄位的舊文件
+  const snap = await db.collection('member_profiles').where('mainLevel', '==', '199').get();
+  if (snap.empty) return { ok: true, note: '目前沒有 199 等的人，所以沒有發任何訊息' };
+  const channel = await client.channels.fetch(target).catch(() => null);
+  if (!channel?.isTextBased()) return { ok: false, reason: '找不到這個頻道，或機器人看不到它' };
+
+  let sentCount = 0, failure = null;
+  const deliver = async (cards) => {
+    const r = await lvDeliverWeekly(target, cards);
+    if (r.ok) sentCount += r.count; else failure = r.reason;
+  };
+  const newcomers = [];
+  for (const docSnap of snap.docs) {
+    try {
+      if (docSnap.data().isRetired || !(await lvIsHere(channel, docSnap.id))) continue;
+      const due = await lvClaimWeekly(docSnap.id);
+      if (!due) continue;
+      if (due.created) newcomers.push(due.card); else await deliver([due.card]);
+    } catch (e) {
+      console.error(`LV199 檢查失敗（${docSnap.id}）：`, e.message);
+      failure = e.message;
+    }
+  }
+  for (let i = 0; i < newcomers.length; i += LV_PER_MESSAGE) await deliver(newcomers.slice(i, i + LV_PER_MESSAGE));
+
+  if (failure) return { ok: false, reason: `有卡片沒發成功（已發 ${sentCount} 張，下次檢查會補）：${failure}` };
+  return { ok: true, note: sentCount ? `已發出 ${sentCount} 張里程碑卡` : '目前沒有到期的里程碑，所以沒有發任何訊息' };
+}
+
+// ── 200 登頂（不受 bc_199 開關影響）──
+async function lvSendSummit(userId) {
+  const ref = db.collection('member_profiles').doc(userId);
+  const claim = await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const pending = snap.exists ? snap.data().lv200?.pending : null;
+    const now = Date.now();
+    if (!pending || (pending.claimAt && now - pending.claimAt < LV_CLAIM_MS)) return null;
+    tx.set(ref, { lv200: { pending: { claimAt: now } } }, { merge: true });
+    return pending;
+  });
+  if (!claim) return;
+  const key = `s|${userId}|${lvKey(claim.ign)}`;
+  if (lvInFlight.has(key)) return;     // 正在送：傳送途中改回又改上去，不能再送第二張
+  lvInFlight.add(key);
+  try {
+    if (!lvDelivered.has(key)) {
+      const sent = await lvSendCards(REPORT_CHANNEL_ID, [{
+        kind: 'summit', uid: userId, ign: claim.ign, job: claim.job, at: claim.at,
+        days: claim.days ?? null, weeks: claim.weeks ?? null, cheers: claim.cheers || 0, week: 0
+      }]);
+      if (sent.ok) lvDelivered.add(key);
+    }
+    const ok = lvDelivered.has(key);
+    await lvPersist(() => db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) return;
+      const rec = snap.data().lv200 || {};
+      const same = !!rec.pending && lvKey(rec.pending.ign) === lvKey(claim.ign);
+      if (!ok) {
+        if (same && rec.pending.at === claim.at) tx.set(ref, { lv200: { pending: { claimAt: null } } }, { merge: true });
+        return;
+      }
+      // 送出去了就一定記成慶祝過，即使傳送途中等級又被改過
+      const done = [...new Set([...(rec.done || []), lvKey(claim.ign)])];
+      tx.set(ref, { lv200: { done, ...(same ? { pending: null } : {}), hasPending: !same && !!rec.pending } }, { merge: true });
+    }));
+  } finally {
+    lvInFlight.delete(key);
+    invalidateProfile(userId);
+  }
+}
+
+async function lvRetrySummits() {
+  if (!db) return;
+  try {
+    const snap = await db.collection('member_profiles').where('lv200.hasPending', '==', true).get();
+    for (const docSnap of snap.docs) {
+      await lvSendSummit(docSnap.id).catch(e => console.error(`LV200 補發失敗（${docSnap.id}）：`, e.message));
+    }
+  } catch (e) { console.error('LV200 補發檢查失敗：', e.message); }
+}
+
+// 寫完等級後呼叫。刻意不讓呼叫端等：發卡和互動回覆互不相依
+function lv199AfterWrite(userId, result) {
+  if (!result) return;
+  (async () => {
+    if (result.summit) await lvSendSummit(userId);
+    if (!result.arrived) return;
+    const entry = await lvBcEntry();
+    if (!entry?.enabled) return;
+    const target = entry.channelId || REPORT_CHANNEL_ID;
+    const channel = await client.channels.fetch(target);
+    if (!(await lvIsHere(channel, userId))) return;
+    const due = await lvClaimWeekly(userId);
+    if (due) await lvDeliverWeekly(target, [due.card]);
+  })().catch(e => console.error(`LV199 立即發卡失敗（${userId}），下次檢查會補：`, e.message));
+}
+
+// ── 按鈕與表單 ──
+// 資料已經寫好了：回覆送不出去（回覆路徑被封鎖）也要繼續更新公開卡片
+const lvReplyFailed = (e) => console.error('LV199 回覆送不出去（資料已記下）：', e.message);
+
+async function lvHandleButton(interaction) {
+  const { customId } = interaction;
+  const say = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+
+  if (customId.startsWith('lv199_exp_')) {
+    const uid = customId.replace('lv199_exp_', '');
+    if (interaction.user.id !== uid) return say('💡 經驗值只有卡片本人可以填寫。');
+    // 直接跳表單，不先讀資料庫
+    const modal = new ModalBuilder().setCustomId(`lv199_expm_${uid}_${interaction.message.id}`).setTitle('巔峰試煉・經驗值（選填）');
+    modal.addComponents(new ActionRowBuilder().addComponents(
+      new TextInputBuilder().setCustomId('lv199_exp').setLabel('目前經驗值 %（0～99.99）').setPlaceholder('例如 62.35')
+        .setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(8)));
+    return interaction.showModal(modal);
+  }
+
+  const uid = customId.replace('lv199_cheer_', '');
+  if (interaction.user.id === uid) return say('💡 自己的卡片，留給大家來加油。');
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const messageId = interaction.message.id;
+  const cardRef = db.collection(LV_CARDS).doc(`${messageId}_${uid}`);
+  const profileRef = db.collection('member_profiles').doc(uid);
+  const outcome = await db.runTransaction(async (tx) => {
+    const cardSnap = await tx.get(cardRef);
+    const profileSnap = await tx.get(profileRef);
+    if (!cardSnap.exists) return 'gone';
+    const card = cardSnap.data();
+    if ((card.by || []).includes(interaction.user.id)) return 'dup';
+    tx.set(cardRef, { by: [...(card.by || []), interaction.user.id] }, { merge: true });
+    const state = profileSnap.exists ? profileSnap.data().lv199 : null;
+    if (card.kind === 'weekly' && state && state.start === card.start) {
+      tx.set(profileRef, { lv199: { cheers: (state.cheers || 0) + 1 } }, { merge: true });
+    }
+    return card.kind;
+  });
+  if (outcome === 'gone') return interaction.editReply('❌ 找不到這張卡片的紀錄。');
+  if (outcome === 'dup') return interaction.editReply('💡 這張卡已經送過了，謝謝！');
+  invalidateProfile(uid);
+  await interaction.editReply(outcome === 'summit' ? '🎉 祝賀送出！' : '📣 加油送出！').catch(lvReplyFailed);
+  await lvRefreshMessage(messageId, false).catch(e => console.error('LV199 更新按鈕數字失敗：', e.message));
+}
+
+async function lvHandleExpModal(interaction) {
+  const [uid, messageId] = interaction.customId.replace('lv199_expm_', '').split('_');
+  const say = (content) => interaction.reply({ content, flags: MessageFlags.Ephemeral });
+  if (interaction.user.id !== uid) return say('💡 經驗值只有卡片本人可以填寫。');
+  const exp = lv199ParseExp(interaction.fields.getTextInputValue('lv199_exp'));
+  if (exp === null) return say('❌ 格式看不懂。請填 0～99.99，最多兩位小數，例如 `62.35`。這次沒有記錄。');
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const cardRef = db.collection(LV_CARDS).doc(`${messageId}_${uid}`);
+  const profileRef = db.collection('member_profiles').doc(uid);
+  const saved = await db.runTransaction(async (tx) => {
+    const cardSnap = await tx.get(cardRef);
+    const profileSnap = await tx.get(profileRef);
+    if (!cardSnap.exists || !profileSnap.exists) return false;
+    const card = cardSnap.data(), data = profileSnap.data(), state = data.lv199;
+    if (String(data.mainLevel) !== '199' || !state || state.start !== card.start || card.week < state.sentWeek) return false;
+    const next = lv199ApplyExp(state, exp, card.week);
+    const delta = next.prevWeek === card.week - 1 && next.prevExp != null ? Math.round((exp - next.prevExp) * 100) / 100 : null;
+    tx.set(profileRef, { lv199: next }, { merge: true });
+    tx.set(cardRef, { exp, delta, ign: state.ign }, { merge: true });
+    return true;
+  });
+  if (!saved) return interaction.editReply('💡 這張是之前的紀錄，請到最新的里程碑卡填寫。');
+  invalidateProfile(uid);
+  await interaction.editReply(`✅ 已記下 **${exp.toFixed(2)}%**，卡片更新中。`).catch(lvReplyFailed);
+  await lvRefreshMessage(messageId, true).catch(e => console.error('LV199 重畫卡片失敗（經驗值已記下）：', e.message));
+}
+
+// 管理員預覽：示意資料發到私人測試頻道，不 @ 任何人、不寫資料、不帶按鈕
+async function lvSendPreview(userId) {
+  const channel = await client.channels.fetch(LV_TEST_CHANNEL_ID);
+  const base = { uid: userId, ign: '範例勇者', job: '主教' };
+  const batches = [
+    [{ ...base, kind: 'weekly', week: 0, day: 1, exp: null, delta: null },
+      { ...base, kind: 'weekly', week: 5, day: 36, exp: 62.35, delta: 8.4 },
+      { ...base, kind: 'weekly', week: 9, day: 64, exp: 97.8, delta: -1.25 }],
+    [{ ...base, kind: 'summit', days: 71, weeks: 10, cheers: 48, at: Date.now() }]
+  ];
+  let images = 0;
+  for (const cards of batches) {
+    const visuals = await lvVisuals(cards);
+    images += visuals.files.length;
+    await channel.send({ content: '🧪 預覽（示意資料，不會寫入）', ...visuals, allowedMentions: { parse: [] } });
+  }
+  return images;
+}
+
 // ===================== 自動廣播管理 =====================
 // 公開廣播（199 倒數、週一突襲、週二名冊、每晚突襲提醒）以前是寫死在程式裡的 cron，
 // 現在改成「內建清單 + Firestore 設定」：
@@ -7106,24 +7869,6 @@ async function bcSend(channelId, payload) {
     console.error('廣播發送失敗:', e.message);
     return { ok: false, reason: e.message };
   }
-}
-
-async function bcRun199(channelId) {
-  if (!db) return { ok: false, reason: '資料庫未連線' };
-  // 只用 mainLevel 篩選。原本多帶 where('isRetired','==',false)，但 Firestore 的
-  // == false 要求欄位存在，沒寫過這欄位的人會被整個漏掉，等於收不到倒數推播。
-  const snap = await db.collection('member_profiles').where('mainLevel', '==', '199').get();
-  if (snap.empty) return { ok: true, note: '目前沒有 199 等的人，所以沒有發任何訊息' };
-  const now = Date.now();
-  const lines = [];
-  snap.forEach(doc => {
-    const data = doc.data();
-    const start = data.reach199At ? data.reach199At.toMillis() : now;
-    const days = Math.floor((now - start) / (1000 * 60 * 60 * 24)) + 1;
-    lines.push(`🔥 <@${data.userId}>（\`${codeSafe(data.nickname || '')}[${data.mainLevel}_${data.mainJob}]\`）邁向 200 等修煉：**第 ${days} 天**！`);
-  });
-  const embed = new EmbedBuilder().setColor(0xE74C3C).setTitle('⏳【即將登頂 200 等】巔峰修煉倒數').setDescription(lines.join('\n').slice(0, 4000));
-  return await bcSend(channelId, { embeds: [embed] });
 }
 
 async function bcRunRaidMon(channelId) {
@@ -7162,7 +7907,7 @@ async function bcRunRaidNight(channelId) {
 
 // days：[] 代表每天；否則是 0(日)~6(六)。times：['HH:mm', ...]，一律台北時間。
 const BC_BUILTIN = [
-  { key: 'bc_199', name: '199 等倒數廣播', desc: '列出所有 199 等的人「邁向 200 等修煉第幾天」。沒有人 199 等就不發。', days: [], times: ['08:00'], run: bcRun199 },
+  { key: 'bc_199', name: '199 週里程碑', desc: '每天檢查 199 等的人，抵達當天與每滿 7 天發一張里程碑卡。固定每天檢查，星期設定無效。關閉後抵達卡也不發；200 登頂卡不受影響。', days: [], times: ['08:00'], run: bcRun199 },
   { key: 'bc_raid_mon', name: '週一突襲結算倒數', desc: '提醒週二 08:00 突襲次數歸零，附「看我的突襲進度」按鈕。', days: [1], times: ['09:00'], run: bcRunRaidMon },
   { key: 'bc_roster_tue', name: '週二名冊更新提醒', desc: '提醒大家更新角色等級，附「一次更新所有角色等級」與「重新報到」按鈕。', days: [2], times: ['09:00', '19:00'], run: bcRunRoster },
   { key: 'bc_raid_night', name: '每晚突襲睡前提醒', desc: '提醒大家把今天打的突襲記上去，附「看我的突襲進度」按鈕。', days: [], times: ['23:00'], run: bcRunRaidNight }
@@ -7194,7 +7939,7 @@ async function bcLoadAll() {
     return {
       key: def.key, name: def.name, desc: def.desc, custom: false, run: def.run,
       enabled: o.enabled !== false,
-      days: Array.isArray(o.days) ? o.days : def.days,
+      days: def.key !== 'bc_199' && Array.isArray(o.days) ? o.days : def.days,   // 里程碑一定要每天檢查
       times: Array.isArray(o.times) && o.times.length ? o.times : def.times,
       channelId: o.channelId || null
     };

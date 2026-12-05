@@ -163,6 +163,17 @@ const client = new Client({
 });
 client.on('error', (err) => console.error('⚠️ Discord Client 發生錯誤:', err));
 
+// Discord 限流診斷：套件遇到限流會安靜地睡到時間到才重送，畫面就一直「正在思考」且沒有任何紀錄。
+// 網址裡的互動 token 不能寫進 Logs，一律遮掉。
+const maskRoute = (r) => String(r || '').replace(/[A-Za-z0-9_\-.]{40,}/g, '***');
+client.rest.on('rateLimited', (i) => {
+  console.warn(`🚦 Discord 限流：${i.method} ${maskRoute(i.route)} 等 ${Math.round(i.retryAfter)}ms（global=${i.global}, scope=${i.scope}）`);
+});
+client.rest.on('invalidRequestWarning', (i) => {
+  console.warn(`🚦 Discord 無效請求累計 ${i.count} 次，剩餘 ${Math.round(i.remainingTime)}ms`);
+});
+client.rest.options.invalidRequestWarningInterval = 50;
+
 // ==========================================
 // 4. 輔助計算工具與里程碑判定
 // ==========================================
@@ -2102,7 +2113,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (customId.startsWith('party_join_')) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const pId = customId.replace('party_join_', '');
+        const joinStartedAt = Date.now();
         const prev = await fetchUserDocSafe(interaction.user.id);
+        console.log(`🔎 party_join 讀名冊完成 ${Date.now() - joinStartedAt}ms`);
 
         const allChars = [];
         if (prev.mainIgn) allChars.push({ ign: prev.mainIgn, job: prev.mainJob || '黑騎士', lv: prev.mainLevel || '120', isMain: true, idx: -1 });
@@ -2133,7 +2146,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         );
         rows.push(customRow);
 
-        return await interaction.editReply({ content: '👉 **請選擇要報名加入的遊戲角色：**', components: rows });
+        console.log(`🔎 party_join 準備送出選單 ${Date.now() - joinStartedAt}ms（${allChars.length} 隻角色、${rows.length} 排）`);
+        await interaction.editReply({ content: '👉 **請選擇要報名加入的遊戲角色：**', components: rows });
+        console.log(`🔎 party_join 已送達 ${Date.now() - joinStartedAt}ms`);
+        return;
       }
 
       // 4. 隊員設定/更新隊伍 Buff (下拉複選)

@@ -682,17 +682,21 @@ function buildWizardConfigCard(userId) {
   const rowJob = new ActionRowBuilder().addComponents(
     new StringSelectMenuBuilder().setCustomId('wiz_select_job').setPlaceholder(`🔽 選擇 ${char.ign} 的職業 (目前: ${char.job || '未選擇'})`).addOptions(jobOptions)
   );
+  // 新人常在第一頁送出後就以為填完了，其實什麼都還沒存。
+  // 所以：建檔按鈕獨立一排、整張卡片只有它是綠色，卡片上方再用大字講「還沒存檔」。
   const rowBtns = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('wiz_btn_add_sub').setLabel('➕ 加填分身角色').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId('wiz_btn_add_sub').setLabel('➕ 加填分身角色').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('wiz_btn_retire')
       .setLabel(session.isRetired ? '🚪 退休中（點此改回現役）' : '🟢 現役中（點此標記退休）')
-      .setStyle(session.isRetired ? ButtonStyle.Secondary : ButtonStyle.Success),
-    new ButtonBuilder().setCustomId('wiz_btn_finish').setLabel('✅ 填寫完畢，立即建檔').setStyle(ButtonStyle.Success)
+      .setStyle(ButtonStyle.Secondary)
+  );
+  const rowFinish = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('wiz_btn_finish').setLabel('💾 立即建檔（按了才會存）').setStyle(ButtonStyle.Success)
   );
 
   const embed = new EmbedBuilder()
-    .setColor(0x5865F2)
-    .setTitle(`📝【名冊精靈登記】正在設定：${isMain ? '👑 本尊角色' : `⚔️ 分身角色 #${session.subs.length + 1}`}`)
+    .setColor(0xE67E22)
+    .setTitle(`⚠️ 尚未存檔｜正在設定：${isMain ? '👑 本尊角色' : `⚔️ 分身角色 #${session.subs.length + 1}`}`)
     .setDescription(
       `🎯 **目標登記成員**：<@${session.targetUserId}>\n` +
       (isMain ? `🏷️ **本人綽號**：\`${session.nickname || '未填'}\`\n` : '') +
@@ -704,11 +708,14 @@ function buildWizardConfigCard(userId) {
       (session.subs.length
         ? `📒 **已登記的分身（會一併保留）**：${session.subs.map(x => `\`${x.ign} Lv.${x.level}\``).join('、')}\n`
         : '') +
-      `💡 **請在下方選擇職業，完成後點擊「立即建檔」！**\n` +
       `🆙 *只是要改等級的話不用走這裡 —— 用 \`/名冊\` 的「更新等級」一次改完更快。*`
     );
 
-  return { embeds: [embed], components: [rowJob, rowBtns] };
+  const content = '## ⚠️ 還沒完成！名冊尚未存檔\n'
+    + `**①** 確認下拉選單的職業是對的（目前：**${char.job || '未選擇'}**）\n`
+    + '**②** 按最下面綠色的 **「💾 立即建檔」**，按了才算報到完成';
+
+  return { content, embeds: [embed], components: [rowJob, rowBtns, rowFinish] };
 }
 
 // ==========================================

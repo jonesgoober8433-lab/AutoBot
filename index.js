@@ -5,7 +5,7 @@ const {
   StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
   UserSelectMenuBuilder,
   ButtonBuilder, ButtonStyle,
-  ModalBuilder, TextInputBuilder, TextInputStyle,
+  ModalBuilder, TextInputBuilder, TextInputStyle, LabelBuilder,
   EmbedBuilder, PermissionFlagsBits, Events, MessageFlags, AttachmentBuilder
 } = require('discord.js');
 const express = require('express');
@@ -145,6 +145,15 @@ const BOOK_SUCCESS_QUOTES = [
 ];
 
 const wizardSessionMap = new Map();
+// 剛建完檔的人（userId → 時間）。建完會清掉暫存，舊卡片若還被按到，不能說「流程中斷」嚇人
+const wizardDoneMap = new Map();
+const WIZ_DONE_TTL_MS = 10 * 60000;
+const WIZ_SAVING_TTL_MS = 30000;   // 建檔中擋連按；超過這個時間視為上次卡住，放行
+function wizLostMsg(userId) {
+  return Date.now() - (wizardDoneMap.get(userId) || 0) < WIZ_DONE_TTL_MS
+    ? '✅ 剛剛已經建好了，不用再按。要改資料請重新點一次報到。'
+    : '❌ 報到流程已中斷（機器人可能剛重啟），請重新點一次報到。';
+}
 const userChoiceMap = new Map();
 
 function getRandomPityQuote() { return PITY_QUOTES[Math.floor(Math.random() * PITY_QUOTES.length)]; }
@@ -669,6 +678,18 @@ function buildRegisterPanelComponents() {
   ];
 }
 
+// 表單裡的職業下拉選單。current 有值才預選；沒有就一定要自己點，不替任何人決定職業
+function jobSelectLabel(customId, label, current) {
+  const menu = new StringSelectMenuBuilder().setCustomId(customId).setPlaceholder('🔽 點此選擇職業').setRequired(true)
+    .addOptions(Object.keys(ROLES.JOBS).map(j => new StringSelectMenuOptionBuilder().setLabel(j).setValue(j).setDefault(current === j)));
+  return new LabelBuilder().setLabel(label).setStringSelectMenuComponent(menu);
+}
+
+// 部署前就開著的舊表單沒有下拉欄位，回傳空字串讓呼叫端處理
+function pickedJob(interaction, customId) {
+  try { return interaction.fields.getStringSelectValues(customId)[0] || ''; } catch { return ''; }
+}
+
 function buildWizardConfigCard(userId) {
   const session = wizardSessionMap.get(userId);
   if (!session) return null;
@@ -1096,7 +1117,11 @@ client.once(Events.ClientReady, async () => {
 
               await ch.send({
                 content: `⏰ **【出團提醒】距離開打僅剩 30 分鐘，請大家準備準時參與！**\n名冊成員：${mentions}`,
-                embeds: [reminderEmbed]
+                embeds: [reminderEmbed],
+                components: p.messageId ? [new ActionRowBuilder().addComponents(
+                  new ButtonBuilder().setLabel('🔗 前往原面板').setStyle(ButtonStyle.Link)
+                    .setURL(`https://discord.com/channels/${ch.guildId}/${p.channelId}/${p.messageId}`)
+                )] : []
               }).catch(() => {});
             }
           }
@@ -1920,7 +1945,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             isRetired: !!prevProxy.isRetired,
             main: {
               ign: prevProxy.mainIgn || '',
-              job: prevProxy.mainJob || '黑騎士',
+              job: prevProxy.mainJob || '',
               level: prevProxy.mainLevel || '120'
             },
             subs: dedupeSubs(prevProxy.subs, prevProxy.mainIgn),
@@ -1933,6 +1958,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           modal.addComponents(
             new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_nickname').setLabel('本人綽號 / 稱呼 (必填)').setValue(prevProxy.nickname || targetUser.username).setStyle(TextInputStyle.Short).setRequired(true)),
             new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_main_ign').setLabel(subCount ? `本尊遊戲 ID (既有 ${subCount} 隻分身會保留)` : '本尊遊戲 ID (必填)').setValue(prevProxy.mainIgn || '').setStyle(TextInputStyle.Short).setRequired(true)),
+            jobSelectLabel('wiz_main_job', '本尊職業 (必選)', prevProxy.mainJob),
             new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_main_level').setLabel('本尊等級 (必填)').setValue(prevProxy.mainLevel || '120').setStyle(TextInputStyle.Short).setRequired(true))
           );
           return await interaction.showModal(modal);
@@ -2132,7 +2158,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           nickname: prev.nickname || interaction.user.username,
           main: {
             ign: prev.mainIgn || '',
-            job: prev.mainJob || '黑騎士',
+            job: prev.mainJob || '',
             level: prev.mainLevel || '120'
           },
           subs: dedupeSubs(prev.subs, prev.mainIgn),
@@ -2144,6 +2170,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         modal.addComponents(
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_nickname').setLabel('本人綽號 / 稱呼 (必填)').setValue(prev.nickname || interaction.user.username).setStyle(TextInputStyle.Short).setRequired(true)),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_main_ign').setLabel('本尊遊戲 ID (必填)').setValue(prev.mainIgn || '').setStyle(TextInputStyle.Short).setRequired(true)),
+          jobSelectLabel('wiz_main_job', '本尊職業 (必選)', prev.mainJob),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_main_level').setLabel('本尊等級 (必填)').setValue(prev.mainLevel || '120').setStyle(TextInputStyle.Short).setRequired(true))
         );
         return await interaction.showModal(modal);
@@ -2151,14 +2178,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       if (customId === 'wiz_btn_retire') {
         const session = wizardSessionMap.get(interaction.user.id);
-        if (!session) return interaction.reply({ content: '❌ 報到流程已中斷（機器人可能剛重啟），請重新點一次報到。', flags: MessageFlags.Ephemeral });
+        if (!session) return interaction.reply({ content: wizLostMsg(interaction.user.id), flags: MessageFlags.Ephemeral });
         session.isRetired = !session.isRetired;
         return await interaction.update(buildWizardConfigCard(interaction.user.id));
       }
 
       if (customId === 'wiz_btn_add_sub') {
         const session = wizardSessionMap.get(interaction.user.id);
-        if (!session) return interaction.reply({ content: '❌ 報到流程已中斷（機器人可能剛重啟），請重新點一次報到。', flags: MessageFlags.Ephemeral });
+        if (!session) return interaction.reply({ content: wizLostMsg(interaction.user.id), flags: MessageFlags.Ephemeral });
+
+        if (session.step === 'SUB' && session.currentSub?.ign && !session.currentSub.job) {
+          return interaction.reply({ content: `❌ 請先幫 **${session.currentSub.ign}** 選職業，再加下一隻分身。`, flags: MessageFlags.Ephemeral });
+        }
 
         if (session.step === 'SUB' && session.currentSub && session.currentSub.ign) {
           session.subs.push(session.currentSub);
@@ -2167,28 +2198,39 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const modal = new ModalBuilder().setCustomId('modal_wizard_step_sub').setTitle(`加填分身 #${session.subs.length + 1}`);
         modal.addComponents(
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_sub_ign').setLabel('分身遊戲 ID (必填)').setStyle(TextInputStyle.Short).setRequired(true)),
+          jobSelectLabel('wiz_sub_job', '分身職業 (必選)'),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('wiz_sub_level').setLabel('分身等級 (必填)').setValue('120').setStyle(TextInputStyle.Short).setRequired(true))
         );
         return await interaction.showModal(modal);
       }
 
       if (customId === 'wiz_btn_finish') {
-        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const session = wizardSessionMap.get(interaction.user.id);
-        if (!session) return interaction.editReply('❌ 報到流程已中斷（機器人可能剛重啟），請重新點一次報到。');
-
-        if (session.step === 'SUB' && session.currentSub && session.currentSub.ign) {
-          session.subs.push(session.currentSub);
+        if (!session) return interaction.reply({ content: wizLostMsg(interaction.user.id), flags: MessageFlags.Ephemeral });
+        if (Date.now() - (session.savingAt || 0) < WIZ_SAVING_TTL_MS) {
+          return interaction.reply({ content: '⏳ 正在建檔中，稍等一下，不用重按。', flags: MessageFlags.Ephemeral });
         }
+        const noJob = !session.main.job ? session.main : (session.step === 'SUB' && session.currentSub?.ign && !session.currentSub.job ? session.currentSub : null);
+        if (noJob) {
+          return interaction.reply({ content: `❌ 還沒選職業：請先在卡片的下拉選單幫 **${noJob.ign}** 選職業，再按建檔。`, flags: MessageFlags.Ephemeral });
+        }
+        session.savingAt = Date.now();
+        // 用 deferUpdate：結果直接蓋掉原本那張卡片，建完按鈕就跟著消失
+        await interaction.deferUpdate();
+
+        // 不改 session.subs 本身：寫入失敗時卡片要重畫，改了分身會重複列出
+        const pendingSubs = session.step === 'SUB' && session.currentSub?.ign
+          ? [...(session.subs || []), session.currentSub]
+          : (session.subs || []);
 
         const mainIgn = (session.main.ign || '').trim();
-        const mainJob = session.main.job || '黑騎士';
+        const mainJob = session.main.job;
         const mainLevel = (session.main.level || '120').replace(/[^0-9]/g, '') || '120';
         const nickname = (session.nickname || interaction.user.username).trim();
         const targetUid = session.targetUserId || interaction.user.id;
 
         // 同 ID 覆蓋舊資料，避免每週報到一次就多存一筆重複角色
-        const rawSubs = (session.subs || []).filter(x => x && x.ign && x.ign.trim());
+        const rawSubs = pendingSubs.filter(x => x && x.ign && x.ign.trim());
         const validSubs = dedupeSubs(rawSubs, mainIgn);
         const dedupedCount = rawSubs.length - validSubs.length;
 
@@ -2210,7 +2252,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
           } catch (e) {
             // 報到表單還留著，直接再按一次就好；同一份資料重寫不會重複建檔
             console.error(`報到寫入失敗（${targetUid}）：`, e.message);
-            return interaction.editReply('⚠️ 資料庫這次沒回應，名冊可能還沒存檔。稍後再按一次「完成」，重複送出不會重複建檔。');
+            session.savingAt = 0;
+            return interaction.editReply({
+              ...buildWizardConfigCard(interaction.user.id),
+              content: '## ⚠️ 資料庫這次沒回應，名冊可能**還沒存檔**\n稍後再按一次 **「💾 立即建檔」**，重複送出不會重複建檔。'
+            });
           }
           lv199AfterWrite(targetUid, lvResult);
         }
@@ -2226,6 +2272,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
 
         wizardSessionMap.delete(interaction.user.id);
+        wizardDoneMap.set(interaction.user.id, Date.now());
 
         const publicChannel = await client.channels.fetch(WELCOME_REGISTER_CHANNEL_ID).catch(() => null);
         if (publicChannel && publicChannel.isTextBased()) {
@@ -2241,10 +2288,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           ? ''
           : `\n\n⚠️ **伺服器暱稱沒改成功**：${nickResult.reason}\n（名冊資料本身已經存好了，不影響）`;
 
-        return await interaction.editReply(
-          `🎉 恭喜完成名冊建檔！成員 <@${targetUid}> 的本尊與 ${validSubs.length} 隻分身已建檔，身分組${nickResult.ok ? '與伺服器暱稱' : ''}已同步更新！` + nickNote +
-          (dedupedCount > 0 ? `\n🧹 偵測到 **${dedupedCount}** 筆重複角色 ID，已自動以最新資料覆蓋。` : '')
-        );
+        return await interaction.editReply({
+          content: `🎉 恭喜完成名冊建檔！成員 <@${targetUid}> 的本尊與 ${validSubs.length} 隻分身已建檔，身分組${nickResult.ok ? '與伺服器暱稱' : ''}已同步更新！` + nickNote +
+            (dedupedCount > 0 ? `\n🧹 偵測到 **${dedupedCount}** 筆重複角色 ID，已自動以最新資料覆蓋。` : ''),
+          embeds: [],
+          components: []
+        });
       }
 
       // 3. 揪團報名入口
@@ -2331,7 +2380,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const modal = new ModalBuilder().setCustomId(`modal_party_custom_single_${pId}`).setTitle('自訂角色報名');
         modal.addComponents(
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_ign').setLabel('1. 角色遊戲 ID (必填)').setStyle(TextInputStyle.Short).setRequired(true)),
-          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_job').setLabel('2. 職業名稱 (例如: 主教、黑騎士)').setStyle(TextInputStyle.Short).setRequired(true)),
+          jobSelectLabel('c_job', '2. 職業 (必選)'),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_lv').setLabel('3. 等級 (純數字)').setValue('120').setStyle(TextInputStyle.Short).setRequired(true)),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_buffs').setLabel('5. 提供Buff與等級 (選填，如: 火滿、速20)').setPlaceholder('眼、速、火、祈禱、楓祝、煙霧彈、置換、極速').setStyle(TextInputStyle.Short).setRequired(false))
         );
@@ -2676,7 +2725,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const modal = new ModalBuilder().setCustomId('modal_card_add_char').setTitle('名片管理 - 新增分身角色');
         modal.addComponents(
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('add_char_ign').setLabel('角色遊戲 ID (必填)').setStyle(TextInputStyle.Short).setRequired(true)),
-          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('add_char_job').setLabel('職業 (例如: 黑騎士、主教、夜使者)').setStyle(TextInputStyle.Short).setRequired(true)),
+          jobSelectLabel('add_char_job', '職業 (必選)'),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('add_char_level').setLabel('等級 (必填)').setValue('120').setStyle(TextInputStyle.Short).setRequired(true))
         );
         return await interaction.showModal(modal);
@@ -3802,7 +3851,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       // 4. 報到精靈職業與擁有者
       if (customId === 'wiz_select_job') {
         const session = wizardSessionMap.get(interaction.user.id);
-        if (!session) return interaction.reply({ content: '❌ 報到流程已中斷（機器人可能剛重啟），請重新點一次報到。', flags: MessageFlags.Ephemeral });
+        if (!session) return interaction.reply({ content: wizLostMsg(interaction.user.id), flags: MessageFlags.Ephemeral });
         const selectedJob = interaction.values[0];
         if (session.step === 'MAIN') session.main.job = selectedJob;
         else if (session.currentSub) session.currentSub.job = selectedJob;
@@ -4420,7 +4469,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         session.step = 'MAIN';
         session.nickname = nickname;
         session.main = {
-          ign, job: session.main?.job || '黑騎士', level
+          ign, job: pickedJob(interaction, 'wiz_main_job') || session.main?.job || '', level
         };
 
         wizardSessionMap.set(interaction.user.id, session);
@@ -4429,14 +4478,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       if (customId === 'modal_wizard_step_sub') {
         const session = wizardSessionMap.get(interaction.user.id);
-        if (!session) return interaction.reply({ content: '❌ 報到流程已中斷（機器人可能剛重啟），請重新點一次報到。', flags: MessageFlags.Ephemeral });
+        if (!session) return interaction.reply({ content: wizLostMsg(interaction.user.id), flags: MessageFlags.Ephemeral });
 
         const ign = interaction.fields.getTextInputValue('wiz_sub_ign').trim();
         const level = clampLevel(interaction.fields.getTextInputValue('wiz_sub_level'), '120');
         const targetUid = session.targetUserId || interaction.user.id;
 
         session.step = 'SUB';
-        session.currentSub = { ign, job: '主教', level };
+        session.currentSub = { ign, job: pickedJob(interaction, 'wiz_sub_job'), level };
 
         return await interaction.reply({ ...buildWizardConfigCard(interaction.user.id), flags: MessageFlags.Ephemeral });
       }
@@ -4541,14 +4590,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (pData.isClosed) return interaction.editReply('🔒 此揪團已關閉招募！');
 
         const ign = interaction.fields.getTextInputValue('c_ign').trim();
-        const rawJob = interaction.fields.getTextInputValue('c_job').trim();
+        const job = pickedJob(interaction, 'c_job');
+        if (!job) return interaction.editReply('❌ 沒有收到職業，請重新開一次表單再選。');
         const lv = clampLevel(interaction.fields.getTextInputValue('c_lv'), '120');
         const rawBuffs = interaction.fields.getTextInputValue('c_buffs')?.trim();
-
-        let job = '黑騎士';
-        for (const validJob of Object.keys(ROLES.JOBS)) {
-          if (rawJob.includes(validJob)) { job = validJob; break; }
-        }
 
         const buffs = parseBuffInput(rawBuffs);
 
@@ -5361,14 +5406,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (customId === 'modal_card_add_char') {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const ign = interaction.fields.getTextInputValue('add_char_ign').trim();
-        const rawJob = interaction.fields.getTextInputValue('add_char_job').trim();
+        const job = pickedJob(interaction, 'add_char_job');
         const level = clampLevel(interaction.fields.getTextInputValue('add_char_level'), '120');
         const targetUid = userChoiceMap.get(`target_add_user_${interaction.user.id}`) || interaction.user.id;
-
-        let job = '黑騎士';
-        for (const validJob of Object.keys(ROLES.JOBS)) {
-          if (rawJob.includes(validJob)) { job = validJob; break; }
-        }
+        if (!job) return interaction.editReply('❌ 沒有收到職業，請重新開一次表單再選。');
 
         const profile = await fetchUserDocSafe(targetUid);
         const subs = profile.subs || [];
@@ -7046,7 +7087,7 @@ function buildAddCharModal(targetUid) {
     .setTitle('名片管理 - 新增分身角色');
   modal.addComponents(
     new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('add_char_ign').setLabel('角色遊戲 ID (必填)').setStyle(TextInputStyle.Short).setRequired(true)),
-    new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('add_char_job').setLabel('職業 (例如: 黑騎士、主教、鏢賊)').setStyle(TextInputStyle.Short).setRequired(true)),
+    jobSelectLabel('add_char_job', '職業 (必選)'),
     new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('add_char_level').setLabel('等級 (必填)').setValue('120').setStyle(TextInputStyle.Short).setRequired(true))
   );
   return modal;

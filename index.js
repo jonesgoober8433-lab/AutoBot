@@ -679,11 +679,18 @@ function buildRegisterPanelComponents() {
 }
 
 // 表單裡的職業下拉選單。current 有值才預選；沒有就一定要自己點，不替任何人決定職業
+// 不設成必填：舊版手機 Discord App 看不到表單裡的下拉選單，必填會讓整張表單送不出去
+// （畫面只跳「出問題了，再試一次」，機器人完全收不到）。沒選到的由送出後的流程補選或說明。
 function jobSelectLabel(customId, label, current) {
-  const menu = new StringSelectMenuBuilder().setCustomId(customId).setPlaceholder('🔽 點此選擇職業').setRequired(true)
+  const menu = new StringSelectMenuBuilder().setCustomId(customId).setPlaceholder('🔽 點此選擇職業').setRequired(false)
     .addOptions(Object.keys(ROLES.JOBS).map(j => new StringSelectMenuOptionBuilder().setLabel(j).setValue(j).setDefault(current === j)));
   return new LabelBuilder().setLabel(label).setStringSelectMenuComponent(menu);
 }
+
+// 表單送出卻沒有職業：多半是沒點選單，或手機 App 太舊、表單裡根本看不到選單
+const NO_JOB_MSG = '❌ 沒有收到職業。\n'
+  + '・表單裡有職業選單：重新開一次表單，記得點選職業。\n'
+  + '・表單裡**看不到**職業選單：手機的 Discord App 版本太舊，請到 App Store／Google Play 更新，或改用電腦版再試。';
 
 // 部署前就開著的舊表單沒有下拉欄位，回傳空字串讓呼叫端處理
 function pickedJob(interaction, customId) {
@@ -4591,7 +4598,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         const ign = interaction.fields.getTextInputValue('c_ign').trim();
         const job = pickedJob(interaction, 'c_job');
-        if (!job) return interaction.editReply('❌ 沒有收到職業，請重新開一次表單再選。');
+        if (!job) return interaction.editReply(NO_JOB_MSG);
         const lv = clampLevel(interaction.fields.getTextInputValue('c_lv'), '120');
         const rawBuffs = interaction.fields.getTextInputValue('c_buffs')?.trim();
 
@@ -5409,7 +5416,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const job = pickedJob(interaction, 'add_char_job');
         const level = clampLevel(interaction.fields.getTextInputValue('add_char_level'), '120');
         const targetUid = userChoiceMap.get(`target_add_user_${interaction.user.id}`) || interaction.user.id;
-        if (!job) return interaction.editReply('❌ 沒有收到職業，請重新開一次表單再選。');
+        if (!job) return interaction.editReply(NO_JOB_MSG);
 
         const profile = await fetchUserDocSafe(targetUid);
         const subs = profile.subs || [];

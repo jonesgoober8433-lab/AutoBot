@@ -3114,12 +3114,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await refreshMapMessage(mapId, { ...mapData, takerId: interaction.user.id }, interaction);
 
         const owner = await client.users.fetch(mapData.creatorId).catch(() => null);
+        let told = null;
         if (owner) {
           const prev = await fetchUserDocSafe(interaction.user.id);
           const who = prev.nickname || prev.mainIgn || interaction.user.displayName;
-          await owner.send(`🔔 **【放圖預約通知】** 冒險家 <@${interaction.user.id}>（\`${who}\`）預約了您在 **${mapData.mapName} 第 ${mapData.channelNum} 頻道** 的圖，離開前請記得交接！`).catch(() => {});
+          told = await owner.send(`🔔 **【放圖預約通知】** 冒險家 <@${interaction.user.id}>（\`${who}\`）預約了您在 **${mapData.mapName} 第 ${mapData.channelNum} 頻道** 的圖，離開前請記得交接！`).catch(() => null);
         }
-        return await interaction.editReply(`✋ 已成功預約【**${mapData.mapName}** 第 ${mapData.channelNum} 頻道】，放圖者已收到私訊通知！`);
+        return await interaction.editReply(`✋ 已成功預約【**${mapData.mapName}** 第 ${mapData.channelNum} 頻道】${told ? '，放圖者已收到私訊通知！' : `！\n⚠️ 私訊沒送到放圖者 <@${mapData.creatorId}>（可能關閉了私訊），請自己說一聲。`}`);
       }
 
       // 【修復】放圖：已交接完成
@@ -6315,12 +6316,14 @@ async function rotProxyWrite(interaction, rotId, targetUid, idxs, { support = fa
   cacheRot(rotId, merged);
   await refreshRotationMessage(rotId, merged, interaction);
 
+  let told = false;
   if (res.written.length) {
     // 一則總結私訊就好。補登 8 格發 8 則私訊等於在轟炸當事人。
     try {
       const u = await client.users.fetch(targetUid);
       await u.send(`👥 <@${interaction.user.id}> 幫你在 **${rot.mapName}** 的排隊表登記了 ${res.written.length} 段：\n${rotSlotRangeLabel(rot, res.written)}\n用的角色是 \`${ign}\`${support ? '（外援，不跟你收費）' : ''}。\n不對的話到面板上用「❌ 取消時段」退掉就好。`);
-    } catch { /* 對方關私訊就算了 */ }
+      told = true;
+    } catch { /* 對方關私訊：登記照算，但下面要講清楚沒送到 */ }
     if (support) {
       try {
         const ch = interaction.channel;
@@ -6332,7 +6335,7 @@ async function rotProxyWrite(interaction, rotId, targetUid, idxs, { support = fa
   }
 
   let out = res.written.length
-    ? `✅ 已幫 <@${targetUid}>（\`${ign}\`${support ? '，外援不分攤' : ''}）登記 ${res.written.length} 段：${rotSlotRangeLabel(rot, res.written)}\n已私訊通知本人。`
+    ? `✅ 已幫 <@${targetUid}>（\`${ign}\`${support ? '，外援不分攤' : ''}）登記 ${res.written.length} 段：${rotSlotRangeLabel(rot, res.written)}\n${told ? '已私訊通知本人。' : '⚠️ 私訊沒送到本人（可能關閉了私訊），請自己說一聲。'}`
     : '😅 一段都沒寫進去。';
   if (res.skipped.length) out += '\n' + rotSkipReport(rot, res.skipped);
   return out;

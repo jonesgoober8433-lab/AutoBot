@@ -6559,7 +6559,11 @@ function buildRotationEmbed(rot, nowMs = Date.now()) {
   const nxt = nxtUsers[0] || null;
 
   const emptyCount = rotEmptyIndexes(rot, nowMs).length;
-  const taken = rot.slotCount - Math.max(0, curIdx) - emptyCount;
+  // 已排算整張表（含補登過去的時段），還空只算現在以後還能接的
+  let taken = 0;
+  for (let i = 0; i < rot.slotCount; i++) if (rotSlotUsers(rot, i).length) taken++;
+  // 跟 buildRotationComponents 收掉登記按鈕的條件一致，按鈕不在了就不要再叫人按
+  const over = rot.isClosed || curIdx >= rot.slotCount;
 
   let status;
   if (rot.isClosed) status = '🔴 **已結束排班**';
@@ -6576,7 +6580,7 @@ function buildRotationEmbed(rot, nowMs = Date.now()) {
     + `　（共 ${Math.round((endAll - rot.startMs) / 3600000 * 10) / 10} 小時）\n`;
 
   const shareLine = rot.allowShare ? '🤝 **團練模式**：同一時段可以多人一起登記，該格費用由這些人均分\n' : '';
-  const supportHint = rot.buyPrice > 0
+  const supportHint = (rot.buyPrice > 0 && !over)
     ? '🆘 找外援幫忙顧圖的話，請他直接按下面的「🆘 我來顧圖」，不收錢\n'
       + '　　**外援條件**：大家都沒有辦法打的時候才找外援\n'
     : '';
@@ -6603,7 +6607,7 @@ function buildRotationEmbed(rot, nowMs = Date.now()) {
       `📌 ${rot.note || '無特殊備註'}\n${range}${money}${shareLine}${supportHint}${todo}` +
       `${PANEL_DIV}\n${status}\n\n${table}${legend}`
     )
-    .setFooter({ text: `一格 ${rotSlotLen(rot)} 分鐘　‧　已排 ${taken} 格　‧　還空 ${emptyCount} 格　‧　▓ 同格多人　‧　▒ 整格外援` });
+    .setFooter({ text: `一格 ${rotSlotLen(rot)} 分鐘　‧　已排 ${taken} 格${over ? '' : `　‧　還空 ${emptyCount} 格`}　‧　▓ 同格多人　‧　▒ 整格外援` });
 
   if (rot.creatorTag) {
     embed.setAuthor({ name: `發起人：${rot.creatorTag}`, iconURL: rot.creatorAvatar || undefined });

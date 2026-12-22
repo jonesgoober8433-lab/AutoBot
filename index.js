@@ -81,30 +81,6 @@ function mdSafe(s) {
   return String(s ?? '').replace(/([\\`*_~|<>])/g, '\\$1').replace(/[\r\n]+/g, ' ');
 }
 
-// 正服/阿泰爾對齊經驗表
-const CLASSIC_EXP_TABLE = [
-  0, 15, 34, 57, 92, 135, 372, 560, 840, 1242,
-  1600, 2100, 2750, 3550, 4550, 5800, 7350, 9250, 11550, 14350,
-  17750, 21850, 26750, 32550, 39400, 47450, 56850, 67750, 80350, 94850,
-  111500, 130500, 152100, 176600, 204300, 235500, 270500, 309700, 353500, 402300,
-  456500, 516700, 583300, 656900, 738000, 827200, 925100, 1032300, 1149500, 1277300,
-  1416500, 1567800, 1732000, 1910000, 2102500, 2310500, 2535000, 2777000, 3037700, 3318200,
-  3619700, 3943400, 4290700, 4662800, 5061200, 5487400, 5942900, 6429400, 6948500, 7502000,
-  8092000, 8720000, 9388000, 10098000, 10852000, 11652000, 12500000, 13398000, 14348000, 15352000,
-  16412000, 17530000, 18708000, 19948000, 21252000, 22622000, 24060000, 25568000, 27148000, 28802000,
-  30532000, 32340000, 34228000, 36198000, 38252000, 40392000, 42620000, 44938000, 47348000, 49852000,
-  52452000, 55150000, 57948000, 60848000, 63852000, 66962000, 70180000, 73508000, 76948000, 80502000,
-  84172000, 87960000, 91868000, 95898000, 100052000, 104332000, 108740000, 113278000, 117948000, 122752000,
-  127692000, 132770000, 137988000, 143348000, 148852000, 154502000, 160300000, 166248000, 172348000, 178602000,
-  185012000, 191580000, 198308000, 205198000, 212252000, 219472000, 226860000, 234418000, 242148000, 250052000,
-  258132000, 266390000, 274787000, 283448000, 292252000, 301242000, 310420000, 319788000, 329348000, 339102000,
-  349052000, 359200000, 369548000, 380098000, 390852000, 401812000, 412980000, 424358000, 435948000, 447752000,
-  459772000, 472010000, 484468000, 497148000, 510052000, 523182000, 536540000, 550128000, 563948000, 578002000,
-  592292000, 606820000, 621588000, 636598000, 651852000, 667235000, 682980000, 698868000, 715008000, 731402000,
-  748052000, 764960000, 782128000, 799558000, 817252000, 835212000, 853440000, 871938000, 890708000, 909752000,
-  929072000, 948670000, 968548000, 988708000, 1009152000, 1029882000, 1050900000, 1072208000, 1093808000, 1115702000
-];
-
 const PITY_QUOTES = [
   "贊助苦主一包強力吸水面紙擦眼淚...",
   "全爆補助金：給老哥買碗暖心熱湯喝...",
@@ -347,17 +323,6 @@ function parseMoneyStrict(rawStr, { max = MONEY_MAX } = {}) {
   const v = parseMoneyInput(s);
   if (!Number.isFinite(v) || v < 0 || v > max) return null;
   return v;
-}
-
-function parseExpInput(rawStr, level) {
-  if (!rawStr) return 0;
-  const s = rawStr.trim();
-  const needExp = CLASSIC_EXP_TABLE[level] || 1;
-  if (s.includes('%')) {
-    const pct = parseFloat(s.replace(/[^0-9.]/g, '')) || 0;
-    return Math.round((pct / 100) * needExp);
-  }
-  return parseMoneyInput(s);
 }
 
 function formatMeso(amount) {
@@ -1000,7 +965,7 @@ async function generateJobEmbed(targetJob) {
     .setDescription(list.length ? list.map((item, idx) => `${idx + 1}. ${item.text}`).join('\n').substring(0, 4000) : `尚無【${targetJob}】登記。`);
 }
 
-function buildJobQueryMenu(isAdmin = false) {
+function buildJobQueryMenu() {
   const options = [
     new StringSelectMenuOptionBuilder().setLabel('📋 全部人員 (依職業分組)').setValue('ALL_JOBS_LIST'),
     new StringSelectMenuOptionBuilder().setLabel('👑 Lv 200 典獄長名冊').setValue('WARDEN_LIST')
@@ -1020,15 +985,6 @@ const commands = [
   new SlashCommandBuilder()
     .setName('名冊')
     .setDescription('我的名片、報到登記、突襲進度、角色管理與成員名冊'),
-
-  new SlashCommandBuilder()
-    .setName('升級試算')
-    .setDescription('楓之谷升級時間精算器 (自訂目標等級與每日目標)')
-    .addIntegerOption(o => o.setName('目前等級').setDescription('您目前的角色等級 (1 ~ 199)').setRequired(true).setMinValue(1).setMaxValue(199))
-    .addIntegerOption(o => o.setName('目標等級').setDescription('想要升到的目標等級 (2 ~ 200)').setRequired(true).setMinValue(2).setMaxValue(200))
-    .addStringOption(o => o.setName('目前經驗值').setDescription('目前累積經驗 (可輸入百分比如 35% 或 實際數字如 5000000)').setRequired(true))
-    .addStringOption(o => o.setName('十分鐘經驗值').setDescription('實測 10 分鐘經驗 (例: 120w，可與每日目標二選一)').setRequired(false))
-    .addStringOption(o => o.setName('每日目標經驗').setDescription('每天預計打多少經驗值 (例: 2000w、1e)').setRequired(false)),
 
   new SlashCommandBuilder()
     .setName('賭局')
@@ -1059,15 +1015,12 @@ const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addStringOption(o => o.setName('模式').setDescription('選擇管理操作').setRequired(true)
       .addChoices(
-        { name: '📖 說明手冊 (help) - 檢視目前所有管理員功能清單', value: 'ADMIN_HELP' },
         { name: '📝 代填/代更新成員名冊', value: 'ADMIN_PROXY_REGISTER' },
         { name: '👥 管理員代管專用控制台 (代添/代更/代刪)', value: 'ADMIN_ROSTER_PANEL' },
+        { name: '🔎 用角色名稱搜尋並刪除（退群的人也找得到）', value: 'ADMIN_DEL_BY_IGN' },
         { name: '🔒 一鍵標記未報到成員為「未認證」', value: 'ADMIN_SET_UNVERIFIED_ALL' },
-        { name: '🧹 一鍵清理名冊中的重複角色 ID', value: 'ADMIN_DEDUPE_ALL' },
         { name: '📌 張貼公開的「報到登記面板」到本頻道', value: 'ADMIN_POST_REGISTER' },
         { name: '⚔️ 查看全體成員的突襲王進度', value: 'ADMIN_RAID_OVERVIEW' },
-        { name: '🩺 一鍵修正超出範圍的等級 (夾回 1~200)', value: 'ADMIN_FIX_LEVELS' },
-        { name: '🏷️ 一鍵重排全部伺服器暱稱 (綽號[等級_職業])', value: 'ADMIN_RESYNC_NICKS' },
         { name: '🔎 張貼「暱稱補填」面板＋列出暱稱不對的人', value: 'ADMIN_POST_NICK_FIX' },
         { name: '📢 管理自動廣播（查看／開關／改時間／新增／刪除）', value: 'ADMIN_BROADCASTS' },
         { name: '🏅 預覽 199／200 卡（發到測試頻道，不通知任何人）', value: 'ADMIN_LV199_PREVIEW' }
@@ -1484,65 +1437,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return await interaction.editReply(buildMyCardPayload(d));
       }
 
-      // 3. /升級試算
-      if (commandName === '升級試算') {
-        await interaction.deferReply();
-        const curLevel = interaction.options.getInteger('目前等級');
-        const targetLevel = interaction.options.getInteger('目標等級');
-        const rawCurExp = interaction.options.getString('目前經驗值').trim();
-        const raw10MinExp = interaction.options.getString('十分鐘經驗值')?.trim();
-        const rawDailyGoal = interaction.options.getString('每日目標經驗')?.trim();
-
-        if (targetLevel <= curLevel) return interaction.editReply('❌ 目標等級必須大於目前等級！');
-
-        const curLevelNeedExp = CLASSIC_EXP_TABLE[curLevel] || 1;
-        const currentExpNum = parseExpInput(rawCurExp, curLevel);
-
-        let remainingExp = Math.max(0, curLevelNeedExp - currentExpNum);
-        for (let lv = curLevel + 1; lv < targetLevel; lv++) {
-          remainingExp += (CLASSIC_EXP_TABLE[lv] || 0);
-        }
-
-        let efficiencyReport = '';
-        if (raw10MinExp) {
-          const exp10Min = parseMoneyInput(raw10MinExp);
-          if (exp10Min > 0) {
-            const expPerHour = exp10Min * 6;
-            const hoursNeeded = (remainingExp / expPerHour);
-            const days24h = (hoursNeeded / 24).toFixed(1);
-            efficiencyReport += `⚡ **實測效率**：\`+${exp10Min.toLocaleString()} EXP / 10分\` (\`+${expPerHour.toLocaleString()} EXP / 小時\`)\n` +
-                                `⏱️ **不斷線總需時間**：\`${hoursNeeded.toFixed(1)} 小時\` (約 \`${days24h} 天\`)\n` +
-                                `📅 **休閒換算**：每天練 2 小時約需 \`${(hoursNeeded / 2).toFixed(0)} 天\` ｜ 每天 4 小時約需 \`${(hoursNeeded / 4).toFixed(0)} 天\`\n`;
-          }
-        }
-
-        let dailyGoalReport = '';
-        if (rawDailyGoal) {
-          const dailyExp = parseMoneyInput(rawDailyGoal);
-          if (dailyExp > 0) {
-            const daysNeeded = Math.ceil(remainingExp / dailyExp);
-            dailyGoalReport += `🎯 **每日目標產出**：\`+${dailyExp.toLocaleString()} EXP / 天\`\n` +
-                               `📆 **預計達成天數**：約需 \`${daysNeeded} 天\` 即可升至 Lv.${targetLevel}！\n`;
-          }
-        }
-
-        const embed = new EmbedBuilder()
-          .setColor(0xF1C40F)
-          .setTitle(`⏳【經典正服】Lv.${curLevel} ➔ Lv.${targetLevel} 升級精算報告`)
-          .setDescription(
-            `👤 **冒險家**：<@${interaction.user.id}>\n` +
-            `📊 **目前進度**：\`Lv.${curLevel} (${((currentExpNum / curLevelNeedExp) * 100).toFixed(2)}%)\`\n` +
-            `🎯 **升到 Lv.${targetLevel} 還需總經驗**：\`${remainingExp.toLocaleString()} EXP\`\n` +
-            `━━━━━━━━━━━━━━━━━━━━\n` +
-            (efficiencyReport || dailyGoalReport ? `${efficiencyReport}${dailyGoalReport}` : `💡 *您可於指令中選填「十分鐘經驗值」或「每日目標經驗」進行時間推算！*\n`) +
-            `━━━━━━━━━━━━━━━━━━━━\n` +
-            `💡 *數值已完整對齊阿泰爾版本經驗值公式*`
-          )
-          .setFooter({ text: '楓之谷阿泰爾經驗精算庫' });
-
-        return await interaction.editReply({ embeds: [embed] });
-      }
-
       // 6. /揪團 (嚴格日期時間格式驗證)
       if (commandName === '揪團') {
         if (!db) return interaction.reply({ content: '❌ 資料庫未連線', flags: MessageFlags.Ephemeral });
@@ -1669,64 +1563,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) return interaction.reply({ content: '❌ 僅超級管理員可使用！', flags: MessageFlags.Ephemeral });
         const mode = interaction.options.getString('模式');
 
-        if (mode === 'ADMIN_HELP') {
-          const helpEmbed = new EmbedBuilder()
-            .setColor(0xF1C40F)
-            .setTitle('📖【超級管理員功能手冊】')
-            .setDescription(
-              `1. 📝 **代填名冊** (\`/管理員功能 模式:代填名冊\`)\n` +
-              `2. 👥 **代管控制台** (\`/管理員功能 模式:代管控制台\`)\n` +
-              `3. 🔒 **一鍵標記未報到成員為未認證** (\`/管理員功能 模式:一鍵標記未認證\`)\n` +
-              `4. 🧹 **一鍵清理重複角色 ID** (\`/管理員功能 模式:一鍵清理重複\`)\n` +
-              `5. 📌 **張貼公開的報到登記面板** (\`/管理員功能 模式:張貼報到面板\`)\n` +
-              `6. ⚔️ **查看全體突襲王進度** (\`/管理員功能 模式:全體突襲進度\`)\n` +
-              `7. 🩺 **一鍵修正超出範圍的等級** (\`/管理員功能 模式:一鍵修正等級\`)\n` +
-              `8. 🏷️ **一鍵重排全部伺服器暱稱** —— 照名冊把每個人的暱稱重新套成 \`綽號[等級_職業]\`，改不動的會列出原因\n` +
-              `9. 🔎 **張貼暱稱補填面板** —— 公開貼一個按鈕讓成員自己填綽號，並私下列出暱稱不對的人\n` +
-              `10. 📢 **管理自動廣播** —— 查看所有自動廣播，開關、改時間與頻道、新增自訂廣播、刪除自訂廣播\n` +
-              `11. 🚪 **強制刪除揪團 / 廢除賭局**\n` +
-              `12. 🏅 **預覽 199／200 卡** —— 示意卡片發到測試頻道，不通知任何人、不寫資料`
-            );
-          return await interaction.reply({ embeds: [helpEmbed], flags: MessageFlags.Ephemeral });
-        }
-
         if (mode === 'ADMIN_POST_REGISTER') {
           await interaction.reply({
             embeds: [buildRegisterPanelEmbed()],
             components: buildRegisterPanelComponents()
           });
           return;
-        }
-
-        if (mode === 'ADMIN_DEDUPE_ALL') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-          const snap = await db.collection('member_profiles').get();
-          let touched = 0, removed = 0;
-          const detail = [];
-
-          for (const docSnap of snap.docs) {
-            const d = docSnap.data();
-            const before = (d.subs || []).length;
-            const after = dedupeSubs(d.subs, d.mainIgn);
-            if (after.length === before) continue;
-            await db.collection('member_profiles').doc(docSnap.id).set({ subs: after }, { merge: true });
-            invalidateProfile(docSnap.id);
-            touched++; removed += (before - after.length);
-            if (detail.length < 15) {
-              detail.push(`• \`${d.nickname || d.mainIgn || docSnap.id}\`：${before} ➔ ${after.length} 隻（清掉 ${before - after.length} 筆）`);
-            }
-          }
-
-          if (!touched) return await interaction.editReply('✅ 掃描完成，名冊中沒有重複的角色 ID。');
-          const embed = new EmbedBuilder()
-            .setColor(0x57F287)
-            .setTitle('🧹【重複角色清理完成】')
-            .setDescription(
-              `共整理 **${touched}** 位成員，移除 **${removed}** 筆重複角色（同 ID 保留最新一筆）。\n` +
-              `━━━━━━━━━━━━━━━━━━━━\n` + detail.join('\n') +
-              (touched > detail.length ? `\n…其餘 ${touched - detail.length} 位未列出` : '')
-            );
-          return await interaction.editReply({ embeds: [embed] });
         }
 
         if (mode === 'ADMIN_SET_UNVERIFIED_ALL') {
@@ -1754,67 +1596,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return await interaction.editReply(`🔒 **一鍵標記完成！** 已成功為伺服器內 **${count}** 位尚未完成報到的成員添加【未認證】身分組！`);
         }
 
-        if (mode === 'ADMIN_FIX_LEVELS') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-          const snap = await db.collection('member_profiles').get();
-          let touched = 0, fixedCount = 0;
-          const detail = [];
-          const nickFails = [];
-
-          for (const docSnap of snap.docs) {
-            const d = docSnap.data();
-            const changes = [];
-            const payload = {};
-
-            if (d.mainIgn) {
-              const fixed = clampLevel(d.mainLevel, d.mainLevel);
-              if (String(d.mainLevel) !== fixed) {
-                changes.push(`\`${d.mainIgn}\` ${d.mainLevel}➔${fixed}`);
-                payload.mainLevel = fixed;
-              }
-            }
-
-            const subs = (d.subs || []).map(s => ({ ...s }));
-            subs.forEach(s => {
-              const fixed = clampLevel(s.level, s.level);
-              if (String(s.level) !== fixed) {
-                changes.push(`\`${s.ign}\` ${s.level}➔${fixed}`);
-                s.level = fixed;
-              }
-            });
-
-            if (!changes.length) continue;
-            payload.subs = subs;
-            await db.collection('member_profiles').doc(docSnap.id).set(payload, { merge: true });
-            invalidateProfile(docSnap.id);
-            touched++; fixedCount += changes.length;
-            if (detail.length < 15) detail.push(`• <@${docSnap.id}>：${changes.join('、')}`);
-
-            // 本尊等級被夾回來的話，身分組與暱稱要跟著重算
-            if (payload.mainLevel) {
-              const merged = { ...d, ...payload, subs };
-              const r = await applyNickname(interaction.guild, docSnap.id, rosterNickname(merged));
-              if (!r.ok) nickFails.push(`• <@${docSnap.id}>：${r.reason}`);
-              await syncMemberRoles(interaction.guild, docSnap.id, merged);
-            }
-          }
-
-          if (!touched) return await interaction.editReply('✅ 掃描完成，所有角色等級都在 1~200 範圍內。');
-          const embed = new EmbedBuilder()
-            .setColor(0x57F287)
-            .setTitle('🩺【等級修正完成】')
-            .setDescription(
-              `共修正 **${touched}** 位成員、**${fixedCount}** 隻角色（超過 200 一律夾回 200）。\n` +
-              `━━━━━━━━━━━━━━━━\n` + detail.join('\n') +
-              (touched > detail.length ? `\n…其餘 ${touched - detail.length} 位未列出` : '') +
-              (nickFails.length
-                ? `\n\n⚠️ **這幾位的伺服器暱稱沒改成功**\n${nickFails.slice(0, 5).join('\n')}`
-                  + (nickFails.length > 5 ? `\n…還有 ${nickFails.length - 5} 位` : '')
-                : '')
-            );
-          return await interaction.editReply({ embeds: [embed] });
-        }
-
         if (mode === 'ADMIN_LV199_PREVIEW') {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const images = await lvSendPreview(interaction.user.id);
@@ -1830,7 +1611,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
 
         // 🔎 暱稱補填：公開貼一個按鈕讓大家自己填綽號，並私下列出「現在暱稱不對」的人給管理員看。
-        // 不會 tag 任何人，也不會動任何人的暱稱 —— 要強制重排請用上面的「一鍵重排」。
+        // 不會 tag 任何人，也不會動任何人的暱稱，由成員自己按按鈕補填。
         if (mode === 'ADMIN_POST_NICK_FIX') {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           const guild = interaction.guild;
@@ -1882,48 +1663,28 @@ client.on(Events.InteractionCreate, async (interaction) => {
             + section('暱稱是空白（從沒被設定過）', blank)
             + section('暱稱跟名冊不一致', wrong)
             + section('名冊資料不完整，組不出暱稱', noNick)
-            + '\n\n💡 想直接強制改回去，用「🏷️ 一鍵重排全部伺服器暱稱」；它用的是名冊裡的綽號，綽號是帳號名的人會被改成帳號名，所以建議先讓大家按面板填綽號。';
+            + '\n\n💡 請上面列出的成員按面板填綽號，機器人就會把暱稱改好。';
           if (out.length > 1900) out = out.slice(0, 1880) + '\n…（太長已截斷）';
           return await interaction.editReply(out);
-        }
-
-        if (mode === 'ADMIN_RESYNC_NICKS') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-          const snap = await db.collection('member_profiles').get();
-          let done = 0, already = 0;
-          const fails = [];
-          const owners = [];
-          let hierarchyHint = '';
-
-          for (const docSnap of snap.docs) {
-            const want = rosterNickname(docSnap.data());
-            if (!want) continue;
-            const r = await applyNickname(interaction.guild, docSnap.id, want);
-            if (r.ok && r.skipped) { already++; continue; }
-            if (r.ok) { done++; await sleep(350); continue; }   // 放慢一點，避免被 Discord 限流
-            if (r.owner) { owners.push(`<@${docSnap.id}>`); continue; }
-            if (r.hierarchy && !hierarchyHint) hierarchyHint = r.reason;
-            if (fails.length < 8) fails.push(`• <@${docSnap.id}>：${r.reason}`);
-            else fails.push('');
-          }
-
-          const embed = new EmbedBuilder()
-            .setColor(fails.length ? 0xF1C40F : 0x57F287)
-            .setTitle('🏷️【伺服器暱稱重排完成】')
-            .setDescription(
-              `改好 **${done}** 位　‧　本來就正確 **${already}** 位　‧　改不動 **${fails.length}** 位\n`
-              + '━━━━━━━━━━━━━━━━\n'
-              + (fails.length ? fails.filter(Boolean).join('\n') : '✅ 全部都是正確的格式。')
-              + (fails.length > 8 ? `\n…還有 ${fails.length - 8} 位` : '')
-              + (owners.length ? `\n\n👑 伺服器擁有者（${owners.join('、')}）Discord 規定改不了，只能本人自己改。` : '')
-              + (hierarchyHint ? `\n\n💡 **多數失敗都是同一個原因**：${hierarchyHint}` : '')
-            );
-          return await interaction.editReply({ embeds: [embed] });
         }
 
         if (mode === 'ADMIN_RAID_OVERVIEW') {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           return await interaction.editReply(await buildRaidAdminOverview());
+        }
+
+        // 代管控制台只選得到還在群裡的人；退群的人要靠這裡用角色名稱找
+        if (mode === 'ADMIN_DEL_BY_IGN') {
+          const modal = new ModalBuilder().setCustomId('modal_del_search_ign').setTitle('用角色名稱搜尋');
+          modal.addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder().setCustomId('del_search_ign')
+                .setLabel('角色名稱（可只打一部分）')
+                .setPlaceholder('例如：沁霜　‧　打「霜」也找得到')
+                .setStyle(TextInputStyle.Short).setRequired(true)
+            )
+          );
+          return await interaction.showModal(modal);
         }
 
         if (mode === 'ADMIN_ROSTER_PANEL') {
@@ -3222,20 +2983,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         // 預設私密。要給大家看就按面板上的 📤 分享面板。
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const embed = await generateJobEmbed('ALL_JOBS_LIST');
-        const isAdmin = isSuperAdmin(interaction.user.id, interaction.memberPermissions);
-        const components = [buildJobQueryMenu(isAdmin)];
+        const components = [buildJobQueryMenu()];
         components.push(new ActionRowBuilder().addComponents(
           new ButtonBuilder().setCustomId('share_roster').setLabel('📤 分享面板').setStyle(ButtonStyle.Secondary)
         ));
-        if (isAdmin) {
-          components.push(
-            new ActionRowBuilder().addComponents(
-              new ButtonBuilder().setCustomId('admin_roster_add_btn').setLabel('➕ 代添角色').setStyle(ButtonStyle.Success),
-              new ButtonBuilder().setCustomId('admin_roster_update_btn').setLabel('🆙 代更等級').setStyle(ButtonStyle.Primary),
-              new ButtonBuilder().setCustomId('admin_roster_delete_btn').setLabel('🗑️ 代刪角色').setStyle(ButtonStyle.Danger)
-            )
-          );
-        }
         return await interaction.editReply({ embeds: [embed], components });
       }
 
@@ -3343,55 +3094,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         await syncMemberRoles(interaction.guild, targetUid, { ...profile, subs: newSubs });
         return await interaction.editReply(`🗑️ 角色【**${ign}**】已成功自名冊與資料庫中徹底刪除，無效身分組已同步清理！`);
-      }
-
-      if (customId === 'admin_roster_add_btn') {
-        const rowUser = new ActionRowBuilder().addComponents(
-          new UserSelectMenuBuilder().setCustomId('admin_select_user_to_add_char').setPlaceholder('👥 選擇要為哪位成員新增角色').setMinValues(1).setMaxValues(1)
-        );
-        return await interaction.reply({ content: '👉 **【管理員代添角色】請先選擇目標成員：**', components: [rowUser], flags: MessageFlags.Ephemeral });
-      }
-
-      if (customId === 'admin_roster_update_btn') {
-        const rowUser = new ActionRowBuilder().addComponents(
-          new UserSelectMenuBuilder().setCustomId('admin_select_user_to_update_lvl').setPlaceholder('👥 選擇要為哪位成員調整等級').setMinValues(1).setMaxValues(1)
-        );
-        return await interaction.reply({ content: '👉 **【管理員代更等級】請先選擇目標成員：**', components: [rowUser], flags: MessageFlags.Ephemeral });
-      }
-
-      if (customId === 'admin_roster_delete_btn') {
-        if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
-          return interaction.reply({ content: '❌ 僅超級管理員可使用！', flags: MessageFlags.Ephemeral });
-        }
-        const rowUser = new ActionRowBuilder().addComponents(
-          new UserSelectMenuBuilder().setCustomId('admin_select_user_to_delete_char').setPlaceholder('👥 方式一：選擇群內成員').setMinValues(1).setMaxValues(1)
-        );
-        const rowBtn = new ActionRowBuilder().addComponents(
-          new ButtonBuilder().setCustomId('admin_del_by_ign_btn').setLabel('🔎 方式二：用角色名稱搜尋').setStyle(ButtonStyle.Primary)
-        );
-        return await interaction.reply({
-          content: '👉 **【管理員代刪角色】兩種方式都可以：**\n'
-            + '‧ **方式一**：從群內成員挑人，再挑他的分身\n'
-            + '‧ **方式二**：直接打角色名稱搜尋 —— **已經退群的人也找得到**',
-          components: [rowUser, rowBtn],
-          flags: MessageFlags.Ephemeral
-        });
-      }
-
-      if (customId === 'admin_del_by_ign_btn') {
-        if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
-          return interaction.reply({ content: '❌ 僅超級管理員可使用！', flags: MessageFlags.Ephemeral });
-        }
-        const modal = new ModalBuilder().setCustomId('modal_del_search_ign').setTitle('用角色名稱搜尋');
-        modal.addComponents(
-          new ActionRowBuilder().addComponents(
-            new TextInputBuilder().setCustomId('del_search_ign')
-              .setLabel('角色名稱（可只打一部分）')
-              .setPlaceholder('例如：沁霜　‧　打「霜」也找得到')
-              .setStyle(TextInputStyle.Short).setRequired(true)
-          )
-        );
-        return await interaction.showModal(modal);
       }
 
       // 【修復】放圖：我要圖 (預約)
@@ -4284,17 +3986,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await interaction.deferUpdate();
         const targetJob = interaction.values[0];
         const embed = await generateJobEmbed(targetJob);
-        const isAdmin = isSuperAdmin(interaction.user.id, interaction.memberPermissions);
-        const components = [buildJobQueryMenu(isAdmin)];
-        if (isAdmin) {
-          components.push(
-            new ActionRowBuilder().addComponents(
-              new ButtonBuilder().setCustomId('admin_roster_add_btn').setLabel('➕ 代添角色').setStyle(ButtonStyle.Success),
-              new ButtonBuilder().setCustomId('admin_roster_update_btn').setLabel('🆙 代更等級').setStyle(ButtonStyle.Primary),
-              new ButtonBuilder().setCustomId('admin_roster_delete_btn').setLabel('🗑️ 代刪角色').setStyle(ButtonStyle.Danger)
-            )
-          );
-        }
+        const components = [buildJobQueryMenu()];
         return await interaction.editReply({ embeds: [embed], components });
       }
 
@@ -4334,42 +4026,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return await interaction.editReply({ content: '', embeds: [embed], components: [row] });
       }
 
-      // 13.【修復】管理員代添角色：選定成員後直接開表單
-      if (customId === 'admin_select_user_to_add_char') {
-        if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
-          return interaction.reply({ content: '❌ 僅超級管理員可使用！', flags: MessageFlags.Ephemeral });
-        }
-        const targetUid = interaction.values[0];
-        userChoiceMap.set(`target_add_user_${interaction.user.id}`, targetUid);
-        return await interaction.showModal(buildAddCharModal(targetUid));
-      }
-
-      // 14.【修復】管理員代更等級：選定成員後列出其角色
-      if (customId === 'admin_select_user_to_update_lvl') {
-        if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
-          return interaction.reply({ content: '❌ 僅超級管理員可使用！', flags: MessageFlags.Ephemeral });
-        }
-        const targetUid = interaction.values[0];
-        const r = await fetchProfileFast(targetUid);
-        if (!r.ok) return interaction.reply({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
-        const prof = r.data;
-        if (!prof.mainIgn && !(prof.subs || []).length) {
-          return interaction.reply({ content: `❌ 成員 <@${targetUid}> 尚未登記任何角色！`, flags: MessageFlags.Ephemeral });
-        }
-        return await interaction.showModal(buildBatchLevelModal(targetUid, prof));
-      }
-
-      // 15.【修復】管理員代刪角色：選定成員後列出其分身
-      if (customId === 'admin_select_user_to_delete_char') {
-        if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
-          return interaction.reply({ content: '❌ 僅超級管理員可使用！', flags: MessageFlags.Ephemeral });
-        }
-        await interaction.deferUpdate();
-        const targetUid = interaction.values[0];
-        const row = await buildCharSelectRowForUser(targetUid, interaction.user.id);
-        if (!row) return await interaction.editReply({ content: `❌ 成員 <@${targetUid}> 沒有可刪除的分身角色！`, components: [] });
-        return await interaction.editReply({ content: `👉 **【代刪角色】請選擇 <@${targetUid}> 要刪除的分身：**`, components: [row] });
-      }
     }
 
     // ----------------------------------------

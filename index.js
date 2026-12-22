@@ -1,6 +1,6 @@
 require('dotenv').config();
 const {
-  Client, GatewayIntentBits, REST, Routes,
+  Client, GatewayIntentBits, MessageType, REST, Routes,
   ActionRowBuilder, SlashCommandBuilder,
   StringSelectMenuBuilder, StringSelectMenuOptionBuilder,
   UserSelectMenuBuilder,
@@ -157,7 +157,8 @@ try {
 // 3. Client 實例建立
 // ==========================================
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers]
+  // GuildMessages 只讓機器人知道「誰標記／回覆了誰」；沒開 MessageContent，所以讀不到訊息文字
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessages]
 });
 client.on('error', (err) => console.error('⚠️ Discord Client 發生錯誤:', err));
 
@@ -618,7 +619,7 @@ function buildRegisterPanelEmbed() {
     .setDescription(
       `歡迎來到冒險者名冊！這裡是**名冊自助中心** —— 下面每一顆按鈕都只會動到**你自己**的資料。\n\n` +
       `📝 **報到 / 更新名冊** —— 第一次來、或要加分身小號\n` +
-      `🪪 **我的名片** —— 看自己的資料，裡面還能管分身、看突襲進度\n` +
+      `🪪 **我的名片** —— 看自己的資料，裡面還能管分身、看突襲進度與行程\n` +
       `🆙 **更新等級** —— 升級了就來按，所有角色一次改完\n` +
       `✏️ **改角色名** —— 遊戲裡改名後同步過來，職業與等級不會變\n\n` +
       `✨ **機器人自動執行**：\n` +
@@ -1149,6 +1150,9 @@ client.once(Events.ClientReady, async () => {
   lvRetrySummits();
   cron.schedule('*/10 * * * *', lvRetrySummits);
 
+  // 每分鐘：突襲行程開打前 30 分鐘與 5 分鐘的私訊提醒
+  cron.schedule('* * * * *', () => rsTick(), { timezone: 'Asia/Taipei' });
+
   // 每分鐘：熱門地圖排隊的換班提醒、30 分鐘預告、空格求援
   cron.schedule('* * * * *', async () => {
     if (!db) return;
@@ -1277,8 +1281,13 @@ client.once(Events.ClientReady, async () => {
       }
       if (removed) console.log(`🧹 已清理 ${removed} 張過期排班表`);
     } catch (e) { console.error('清理排班表異常:', e.message); }
+    await rsCleanup();
   }, { timezone: 'Asia/Taipei' });
 
+});
+
+client.on(Events.MessageCreate, (message) => {
+  mnHandleMessage(message).catch(e => console.error('標記通知異常:', e.message));
 });
 
 client.on(Events.GuildMemberAdd, async (member) => {
@@ -1763,6 +1772,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const customId = interaction.customId;
 
       if (customId.startsWith('lv199_')) return await lvHandleButton(interaction);
+      if (customId.startsWith('mn_')) return await mnHandleButton(interaction);
+      if (customId === 'rs_open' || customId === 'rs_add' || customId === 'rs_cancel') return await rsHandleButton(interaction);
 
       // 2. 報到精靈
       // 📢 自動廣播管理（僅超級管理員）
@@ -2940,10 +2951,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (!profile.mainIgn && !(profile.subs || []).length) {
           return await interaction.editReply('📜 您還沒有名冊資料，請先用 \`/名冊\` 完成報到！');
         }
-        return await interaction.editReply(buildRaidPayload(
-          profile, profile.nickname || profile.mainIgn,
-          { isAdmin: isSuperAdmin(interaction.user.id, interaction.memberPermissions) }
-        ));
+        return await interaction.editReply(await raidPanel(interaction, profile));
       }
 
       if (customId === 'raid_btn_update') {
@@ -2966,10 +2974,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         rows.forEach(c => { c.used = 0; });
         await saveRaidState(interaction.user.id, rows);
         const merged = { ...profile, raid: { weekKey: raidWeekKey(), chars: raidCharsMap(rows) } };
-        return await interaction.editReply(buildRaidPayload(
-          merged, profile.nickname || profile.mainIgn,
-          { isAdmin: isSuperAdmin(interaction.user.id, interaction.memberPermissions) }
-        ));
+        return await interaction.editReply(await raidPanel(interaction, merged));
       }
 
       if (customId === 'raid_btn_admin_all') {
@@ -3221,6 +3226,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return await interaction.editReply(bcDetailPayload(interaction.values[0]));
       }
 
+      if (customId === 'rs_pick' || customId === 'rs_del') return await rsHandleSelect(interaction);
+
       // 快速登記：選到哪隻就幫那隻加次數，加完直接刷新同一個面板
       if (customId === 'raid_sel_plus7') {
         await interaction.deferUpdate();
@@ -3239,10 +3246,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         await saveRaidState(interaction.user.id, rows);
         const merged = { ...profile, raid: { weekKey: raidWeekKey(), chars: raidCharsMap(rows) } };
-        await interaction.editReply(buildRaidPayload(
-          merged, profile.nickname || profile.mainIgn,
-          { isAdmin: isSuperAdmin(interaction.user.id, interaction.memberPermissions) }
-        ));
+        await interaction.editReply(await raidPanel(interaction, merged));
         return await interaction.followUp({
           content: `⚔️ **${target.ign}** 記上了：\`${from} ➔ ${target.used} / ${target.cap} 次\``
             + (target.used >= target.cap ? '　✅ 這隻打滿了！' : `　還差 ${target.cap - target.used} 次`),
@@ -4047,6 +4051,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const customId = interaction.customId;
 
       if (customId.startsWith('lv199_expm_')) return await lvHandleExpModal(interaction);
+      if (customId.startsWith('modal_rs_')) return await rsHandleModal(interaction);
 
       // 📢 自動廣播：新增、改排程、改內容。三張表單共用同一套驗證，任何一項看不懂就整張退回、什麼都不寫。
       if (customId === 'modal_bc_add' || customId.startsWith('modal_bc_sched_') || customId.startsWith('modal_bc_text_')) {
@@ -4797,9 +4802,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (bad.length) note += `\n⚠️ 這幾行看不懂：${bad.slice(0, 5).map(x => '\`' + x + '\`').join('、')}`;
 
         return interaction.editReply({
-          content: note.slice(0, 1900),
-          ...buildRaidPayload(merged, profile.nickname || profile.mainIgn,
-            { isAdmin: isSuperAdmin(interaction.user.id, interaction.memberPermissions) })
+          // 管理員代改別人的次數時，不能順便看到（也不能誤顯示自己的）行程
+          ...(targetUid === interaction.user.id
+            ? await raidPanel(interaction, merged)
+            : buildRaidPayload(merged, profile.nickname || profile.mainIgn, { isAdmin: true })),
+          content: note.slice(0, 1900)
         });
       }
 
@@ -5295,7 +5302,10 @@ function buildMyCardPayload(d) {
     new ButtonBuilder().setCustomId('refresh_card').setLabel('🔄 即時更新').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder().setCustomId('share_card').setLabel('📤 分享面板').setStyle(ButtonStyle.Secondary)
   );
-  return { embeds: [embed], components: [row1, row2] };
+  const row3 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('mn_menu').setLabel('🔔 標記通知設定').setStyle(ButtonStyle.Secondary)
+  );
+  return { embeds: [embed], components: [row1, row2, row3] };
 }
 
 // 同一個遊戲 ID 只保留一筆：後填的覆蓋先填的，並排除與本尊同名的分身。
@@ -5532,8 +5542,350 @@ function buildRaidPayload(profile, displayName, opts = {}) {
       ));
     }
   }
-  return { embeds: [embed], components };
+  // 行程是私人的：只有 raidPanel 會傳 schedules 進來，分享與管理員檢視都不帶
+  if (opts.schedules === undefined || opts.readonly) return { embeds: [embed], components };
+  return { embeds: [embed, rsEmbed(opts.schedules)], components: rsComponents(components, rows, opts) };
 }
+
+// ===================== 突襲行程（私訊提醒） =====================
+// raid_schedules：{ userId, boss, chars[], startMs, sent30, sent5 }。行程只給本人看。
+const RS_COLLECTION = 'raid_schedules';
+const RS_MAX = 20;                    // 每人未來的行程上限（取消選單最多 25 個選項）
+const RS_MAX_AHEAD_MS = 60 * 86400000;
+const RS_KEEP_MS = 86400000;          // 開打後留 24 小時再清
+
+// 開面板：進度＋自己的行程。讀不到行程時傳 null，面板會明講，不會假裝沒有行程
+async function raidPanel(interaction, profile, extra = {}) {
+  const schedules = await rsList(interaction.user.id).catch(e => { console.error('讀取突襲行程失敗:', e.message); return null; });
+  const payload = buildRaidPayload(profile, profile.nickname || profile.mainIgn, {
+    isAdmin: isSuperAdmin(interaction.user.id, interaction.memberPermissions), schedules, ...extra
+  });
+  // 清掉面板上方的舊提示（例如「已記下」），不然取消行程後那句話還留著
+  return { content: '', ...payload };
+}
+
+async function rsList(uid, nowMs = Date.now()) {
+  const snap = await withTimeout(db.collection(RS_COLLECTION).where('userId', '==', uid).get(), PROFILE_SLOW_MS);
+  return snap.docs.map(d => ({ ...d.data(), id: d.id }))
+    .filter(s => s.startMs > nowMs).sort((a, b) => a.startMs - b.startMs);
+}
+
+function rsWhen(ms) { return `${rotDayLabel(ms)} ${tpeClock(ms).slice(0, 5)}`; }
+function rsChars(chars) {
+  const list = (chars || []).map(c => `\`${codeSafe(c)}\``);
+  return list.slice(0, 5).join('、') + (list.length > 5 ? ` 等 ${list.length} 隻` : '');
+}
+
+function rsEmbed(schedules) {
+  const embed = new EmbedBuilder().setColor(0x5865F2).setTitle('📅 接下來的行程')
+    .setFooter({ text: '只有你看得到　‧　開打前 30 分鐘與 5 分鐘會私訊你' });
+  if (!schedules) return embed.setDescription('⚠️ 行程暫時讀不到，請按「🔄 即時更新」再試一次。');
+  if (!schedules.length) return embed.setDescription('還沒有行程。按「📅 新增行程」記下幾點打什麼王，時間快到我會私訊你。');
+  const lines = [];
+  let used = 0;
+  for (const s of schedules) {
+    const line = `\`${rsWhen(s.startMs)}\`　**${mdSafe(s.boss)}**　${rsChars(s.chars)}`;
+    if (used + line.length > 1800) break;
+    lines.push(line); used += line.length + 1;
+  }
+  if (lines.length < schedules.length) lines.push(`…還有 ${schedules.length - lines.length} 筆`);
+  return embed.setDescription(lines.join('\n'));
+}
+
+// mode：'pick' 選角色、'cancel' 選要取消的行程；平常則在面板下面多一排行程按鈕
+function rsComponents(components, rows, { schedules, mode }) {
+  const back = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('refresh_raid').setLabel('↩️ 返回').setStyle(ButtonStyle.Secondary));
+  if (mode === 'pick') {
+    const options = rows.slice(0, 25).map((c, i) => new StringSelectMenuOptionBuilder()
+      .setLabel(c.ign.slice(0, 100)).setDescription(`${c.job} Lv.${c.level}`.slice(0, 100)).setValue(String(i)));
+    return [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('rs_pick')
+      .setPlaceholder('🔽 這次用哪隻角色打？可多選').setMinValues(1).setMaxValues(options.length).addOptions(options)), back];
+  }
+  if (mode === 'cancel' && schedules?.length) {
+    const options = schedules.slice(0, 25).map(s => new StringSelectMenuOptionBuilder()
+      .setLabel(`${rsWhen(s.startMs)}　${s.boss}`.slice(0, 100))
+      .setDescription((s.chars || []).join('、').slice(0, 100) || '—').setValue(s.id));
+    return [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('rs_del')
+      .setPlaceholder('🗑️ 選要取消的行程，可多選').setMinValues(1).setMaxValues(options.length).addOptions(options)), back];
+  }
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('rs_add').setLabel('📅 新增行程').setStyle(ButtonStyle.Success));
+  if (schedules?.length) row.addComponents(
+    new ButtonBuilder().setCustomId('rs_cancel').setLabel('🗑️ 取消行程').setStyle(ButtonStyle.Secondary));
+  return [...components, row];
+}
+
+// where：p＝從自己的私密面板來（送出後更新同一張）；u＝從公開公告來（送出後另開私密訊息）
+// 角色用名冊順序放在表單代號裡：舊版手機看不到表單內的下拉選單，所以角色要在表單之前選好
+function rsModal(where, idxs) {
+  return new ModalBuilder().setCustomId(`modal_rs_${where}_${idxs.join('.')}`).setTitle('記突襲行程').addComponents(
+    new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rs_boss').setLabel('打什麼突襲王')
+      .setPlaceholder('例如：女神、樹王、困難炎魔').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(30)),
+    new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('rs_when').setLabel('什麼時候（台北時間，24 小時制）')
+      .setPlaceholder('例如 12/25 21:00　或　21:00').setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(20)));
+}
+
+// 回傳毫秒；看不懂回 null。只填時間而且已經過了＝明天；沒寫年份又差了半年以上＝明年
+function rsParseWhen(raw, nowMs = Date.now()) {
+  const str = String(raw || '').normalize('NFKC').trim();
+  let ms = rotParseWhen(str, nowMs, false);
+  if (ms === null) return null;
+  if (ms <= nowMs) {
+    if (/^\d{1,2}:\d{2}$/.test(str)) ms += 86400000;
+    else if (!/^\d{4}/.test(str) && nowMs - ms > 180 * 86400000) ms = rotParseWhen(`${tpeToday(nowMs).year + 1}/${str}`, nowMs, false);
+  }
+  return ms;
+}
+
+async function rsHandleButton(interaction) {
+  const fromPublic = interaction.customId === 'rs_open';
+  if (interaction.customId === 'rs_cancel') {
+    await interaction.deferUpdate();
+    const r = await fetchProfile(interaction.user.id);
+    if (!r.ok) return await interaction.followUp({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
+    return await interaction.editReply(await raidPanel(interaction, r.data, { mode: 'cancel' }));
+  }
+  // 可能要直接跳表單，跳之前不能 defer，所以走快速讀取
+  const r = await fetchProfileFast(interaction.user.id);
+  if (!r.ok) return await interaction.reply({ content: DB_SLOW_MSG, flags: MessageFlags.Ephemeral });
+  const rows = getRaidState(r.data);
+  if (!rows.length) {
+    return await interaction.reply({ content: '📜 您還沒有名冊資料，請先用 `/名冊` 完成報到！', flags: MessageFlags.Ephemeral });
+  }
+  if (rows.length === 1) return await interaction.showModal(rsModal(fromPublic ? 'u' : 'p', [0]));
+  if (fromPublic) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  else await interaction.deferUpdate();
+  return await interaction.editReply(await raidPanel(interaction, r.data, { mode: 'pick' }));
+}
+
+async function rsHandleSelect(interaction) {
+  if (interaction.customId === 'rs_pick') {
+    return await interaction.showModal(rsModal('p', [...interaction.values].sort((a, b) => a - b)));
+  }
+  await interaction.deferUpdate();
+  let removed = 0;
+  try {
+    for (const id of interaction.values) {
+      const ref = db.collection(RS_COLLECTION).doc(id);
+      const doc = await ref.get();
+      if (!doc.exists || doc.data().userId !== interaction.user.id) continue;   // 只能刪自己的
+      await ref.delete();
+      removed++;
+    }
+  } catch (e) {
+    console.error('取消突襲行程失敗:', e.message);
+    return await interaction.followUp({ content: `❌ 沒有全部取消成功（已取消 ${removed} 筆），請再試一次。`, flags: MessageFlags.Ephemeral });
+  }
+  const r = await fetchProfile(interaction.user.id);
+  if (r.ok) await interaction.editReply(await raidPanel(interaction, r.data));
+  return await interaction.followUp({ content: `🗑️ 已取消 ${removed} 筆行程，不會再提醒。`, flags: MessageFlags.Ephemeral });
+}
+
+async function rsHandleModal(interaction) {
+  const [, where, idxStr] = interaction.customId.match(/^modal_rs_([pu])_([\d.]+)$/) || [];
+  const onPanel = where === 'p';
+  if (onPanel) await interaction.deferUpdate();
+  else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  const fail = (msg) => onPanel
+    ? interaction.followUp({ content: msg, flags: MessageFlags.Ephemeral })
+    : interaction.editReply({ content: msg });
+
+  const uid = interaction.user.id;
+  const boss = interaction.fields.getTextInputValue('rs_boss').replace(/\s+/g, ' ').trim();
+  const rawWhen = interaction.fields.getTextInputValue('rs_when');
+  const now = Date.now();
+  const startMs = rsParseWhen(rawWhen, now);
+  const again = '這次**沒有存**，請重新操作。';
+  if (!boss) return await fail(`❌ 沒有填突襲王名稱。${again}`);
+  if (startMs === null) return await fail(`❌ 看不懂時間「${mdSafe(rawWhen)}」。請寫成 \`12/25 21:00\` 或 \`21:00\`。${again}`);
+  if (startMs <= now) return await fail(`❌ ${rsWhen(startMs)} 已經過了。${again}`);
+  if (startMs - now > RS_MAX_AHEAD_MS) return await fail(`❌ 最遠只能記 60 天內的行程，你填的是 ${rsWhen(startMs)}。${again}`);
+
+  const r = await fetchProfile(uid);
+  if (!r.ok) return await fail(DB_SLOW_MSG);
+  const rows = getRaidState(r.data);
+  const picked = (idxStr || '').split('.').map(i => rows[+i]?.ign).filter(Boolean);
+  if (!picked.length) return await fail(`❌ 找不到選的角色，名冊可能剛剛改過。${again}`);
+
+  let chars;
+  try {
+    const mine = await rsList(uid, now);
+    // 同一個人、同時間、同一隻王固定是同一筆：連按兩次不會變兩筆，分次登記則把角色併進去
+    const id = `${uid}_${startMs}_${encodeURIComponent(boss.toLowerCase())}`;
+    if (mine.length >= RS_MAX && !mine.some(s => s.id === id)) {
+      return await fail(`❌ 每個人最多記 ${RS_MAX} 筆行程，請先取消不用的。${again}`);
+    }
+    const ref = db.collection(RS_COLLECTION).doc(id);
+    chars = await db.runTransaction(async (tx) => {
+      const doc = await tx.get(ref);
+      const old = doc.exists ? doc.data() : null;
+      const all = [...new Set([...(old?.chars || []), ...picked])];
+      tx.set(ref, {
+        userId: uid, boss, chars: all, startMs, createdAt: old?.createdAt || now,
+        sent30: old ? !!old.sent30 : startMs - now <= 30 * 60000,   // 已經不到 30 分鐘：只剩 5 分鐘那次
+        sent5: !!old?.sent5
+      });
+      return all;
+    });
+  } catch (e) {
+    console.error('突襲行程寫入失敗:', e.message);
+    return await fail(`❌ 資料庫沒有回應，${again}`);
+  }
+
+  let told = false;
+  try {
+    await interaction.user.send(`✅ **已記下突襲行程**\n${rsWhen(startMs)}　**${mdSafe(boss)}**　${rsChars(chars)}\n開打前我會在這裡提醒你。`);
+    told = true;
+  } catch { /* 對方關私訊：行程照存，下面要講清楚 */ }
+  const note = `✅ 已記下：${rsWhen(startMs)}　**${mdSafe(boss)}**　${rsChars(chars)}\n`
+    + (told ? '📨 已私訊你確認，開打前會再提醒。'
+      : '⚠️ **私訊沒送到你，到時候也會收不到提醒。** 請到伺服器的「隱私設定」打開「私人訊息」。');
+  const panel = await raidPanel(interaction, r.data);
+  if (!onPanel) return await interaction.editReply({ ...panel, content: note });
+  await interaction.editReply(panel);
+  return await interaction.followUp({ content: note, flags: MessageFlags.Ephemeral });
+}
+
+async function rsTick() {
+  if (!db) return;
+  try {
+    const now = Date.now();
+    // 兩端都要限制：只讀 30 分鐘內要開打的，過去的不能每分鐘重讀（會燒 Firestore 免費額度）
+    const snap = await db.collection(RS_COLLECTION)
+      .where('startMs', '>', now).where('startMs', '<=', now + 30 * 60000).get();
+    await Promise.all(snap.docs.map(d => rsRemind(d.ref, now).catch(e => console.error('突襲行程提醒失敗:', e.message))));
+  } catch (e) { console.error('突襲行程提醒異常:', e.message); }
+}
+
+async function rsRemind(ref, now) {
+  // 先在 transaction 裡搶到「這次由我發」再發，部署時新舊兩個機器人重疊也只會發一次
+  const hit = await db.runTransaction(async (tx) => {
+    const doc = await tx.get(ref);
+    if (!doc.exists) return null;                       // 剛被取消
+    const s = doc.data(), left = s.startMs - now;
+    if (left <= 0 || left > 30 * 60000) return null;
+    const flag = left <= 5 * 60000 ? 'sent5' : 'sent30';
+    if (s[flag]) return null;
+    tx.update(ref, { [flag]: true });
+    return { s, flag, min: Math.ceil(left / 60000) };
+  });
+  if (!hit) return;
+  const { s, flag, min } = hit;
+  try {
+    const u = await client.users.fetch(s.userId);
+    await u.send(`⏰ **${min} 分鐘後打 ${mdSafe(s.boss)}**\n${rsWhen(s.startMs)}　${rsChars(s.chars)}`);
+  } catch (e) {
+    if (e.code === 50007) return;                       // 對方關私訊，重試也沒用
+    console.error('突襲行程私訊失敗，下一分鐘再試:', e.message);
+    await ref.update({ [flag]: false }).catch(() => {});
+  }
+}
+
+async function rsCleanup() {
+  try {
+    const cutoff = Date.now() - RS_KEEP_MS;
+    const snap = await db.collection(RS_COLLECTION).where('startMs', '<', cutoff).limit(300).get();
+    for (const doc of snap.docs) if (doc.data().startMs < cutoff) await doc.ref.delete().catch(() => {});
+  } catch (e) { console.error('清理突襲行程異常:', e.message); }
+}
+
+// ===================== 被標記／被回覆的私訊通知 =====================
+// 預設開啟，個人可關。設定獨立存 notify_prefs：沒報到的人也能關，不可在名冊產生半套資料。
+const MN_COLLECTION = 'notify_prefs';
+const MN_COOLDOWN_MS = 5 * 60000;     // 同一人在同頻道標同一對象，5 分鐘只通知一次
+const MN_PREF_TTL_MS = 10 * 60000;
+const MN_BLOCKED_MS = 60 * 60000;     // 對方關了私訊：一小時內不再試
+const MN_MAX_TARGETS = 20;
+const MN_LAST = new Map();
+const MN_PREFS = new Map();
+const MN_BLOCKED = new Map();
+
+async function mnIsOff(uid, fresh = false) {
+  const hit = MN_PREFS.get(uid);
+  if (!fresh && hit && Date.now() - hit.at < MN_PREF_TTL_MS) return hit.off;
+  const doc = await withTimeout(db.collection(MN_COLLECTION).doc(uid).get(), PROFILE_SLOW_MS);
+  const off = !!(doc.exists && doc.data().mentionOff);
+  MN_PREFS.set(uid, { off, at: Date.now() });
+  return off;
+}
+
+async function mnHandleMessage(message) {
+  if (!db || !message.guild || message.author?.bot || message.webhookId) return;
+  if (message.type !== MessageType.Default && message.type !== MessageType.Reply) return;
+  const replied = message.type === MessageType.Reply ? message.mentions.repliedUser : null;
+  const targets = new Map(message.mentions.users);
+  if (replied) targets.set(replied.id, replied);        // 回覆時關掉 ping，mentions 裡不會有他
+
+  const now = Date.now();
+  if (MN_LAST.size > 2000) for (const [k, t] of MN_LAST) if (now - t > MN_COOLDOWN_MS) MN_LAST.delete(k);
+  let n = 0;
+  for (const u of targets.values()) {
+    if (u.bot || u.id === message.author.id) continue;
+    if (++n > MN_MAX_TARGETS) break;
+    const key = `${u.id}:${message.author.id}:${message.channelId}`;
+    if (now - (MN_LAST.get(key) || 0) < MN_COOLDOWN_MS || now - (MN_BLOCKED.get(u.id) || 0) < MN_BLOCKED_MS) continue;
+    MN_LAST.set(key, now);
+    await mnNotify(message, u, replied?.id === u.id).catch(e => console.error(`標記通知失敗（${u.id}）：`, e.message));
+  }
+}
+
+async function mnNotify(message, target, isReply) {
+  if (await mnIsOff(target.id)) return;                 // 讀不到設定會丟錯 → 不發，不打擾可能已關閉的人
+  const member = await message.guild.members.fetch(target.id).catch(() => null);
+  if (!member || !message.channel?.permissionsFor?.(member)?.has(PermissionFlagsBits.ViewChannel)) return;
+  const who = mdSafe(message.member?.displayName || message.author.username);
+  const embed = new EmbedBuilder().setColor(0xFFA500).setTitle('🔔 叩叩叩叩！')
+    .setDescription(`**${who}** 在 **#${mdSafe(message.channel.name)}** ${isReply ? '回覆了你 💬' : '標記了你 🚩'}\n\n`
+      + `👉 **[點擊這裡快速跳轉過去查看](${message.url})**`)
+    .setFooter({ text: 'Auto-Bot 訊息通知' }).setTimestamp(message.createdTimestamp);
+  try {
+    await member.send({ embeds: [embed], components: [mnRow('mn_', false)] });
+  } catch (e) {
+    if (e.code !== 50007) throw e;
+    MN_BLOCKED.set(target.id, Date.now());
+  }
+}
+
+function mnRow(prefix, off) {
+  return new ActionRowBuilder().addComponents(off
+    ? new ButtonBuilder().setCustomId(`${prefix}on`).setLabel('🔔 重新開啟標記通知').setStyle(ButtonStyle.Success)
+    : new ButtonBuilder().setCustomId(`${prefix}off`).setLabel('🔕 關閉標記通知').setStyle(ButtonStyle.Secondary));
+}
+
+function mnSettingPayload(off) {
+  return {
+    content: `🔔 **標記通知：${off ? '已關閉' : '開啟中'}**\n有人標記你或回覆你的訊息時，機器人會私訊你，附上跳轉連結。`,
+    components: [mnRow('mn_set_', off)]
+  };
+}
+
+// mn_menu：名冊裡的設定頁；mn_set_on/off：在設定頁切換；mn_on/off：在私訊通知上切換
+async function mnHandleButton(interaction) {
+  const id = interaction.customId, uid = interaction.user.id;
+  if (id === 'mn_menu') {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    let off;
+    try { off = await mnIsOff(uid, true); }
+    catch (e) { console.error('讀取標記通知設定失敗:', e.message); return await interaction.editReply(DB_SLOW_MSG); }
+    return await interaction.editReply(mnSettingPayload(off));
+  }
+  await interaction.deferUpdate();
+  const off = id.endsWith('off');
+  try {
+    await db.collection(MN_COLLECTION).doc(uid).set({ mentionOff: off, updatedAt: Date.now() }, { merge: true });
+  } catch (e) {
+    console.error('標記通知設定寫入失敗:', e.message);
+    return await interaction.followUp({ content: '❌ 設定沒有存成功，請再按一次。', flags: MessageFlags.Ephemeral });
+  }
+  MN_PREFS.set(uid, { off, at: Date.now() });
+  if (id.startsWith('mn_set_')) return await interaction.editReply(mnSettingPayload(off));
+  return await interaction.editReply({
+    content: off ? '🔕 已關閉標記通知。想再打開，按下面的按鈕，或到 `/名冊` →「標記通知設定」。' : '🔔 標記通知已開啟。',
+    components: [mnRow('mn_', off)]
+  });
+}
+
 
 // 批次表單：已用次數與上限都預填好，把 7 改成 14 就等於註記吃了突襲卷
 function buildRaidModal(targetUid, profile, nowMs = Date.now()) {
@@ -7643,9 +7995,10 @@ async function bcRunRaidNight(channelId) {
   const embed = new EmbedBuilder()
     .setColor(0x5865F2)
     .setTitle('🌙 記錄今天的突襲')
-    .setDescription('按下面的按鈕看每隻角色還差幾次，我可以幫你記住，只有你看得到 🤫');
+    .setDescription('按下面的按鈕看每隻角色還差幾次，也可以記下次幾點打什麼王，時間快到我會私訊你，只有你看得到 🤫');
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId('btn_raid_self').setLabel('⚔️ 看我的突襲進度').setStyle(ButtonStyle.Primary)
+    new ButtonBuilder().setCustomId('btn_raid_self').setLabel('⚔️ 看我的突襲進度').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId('rs_open').setLabel('📅 記突襲行程').setStyle(ButtonStyle.Success)
   );
   return await bcSend(channelId, { embeds: [embed], components: [row] });
 }
@@ -7655,7 +8008,7 @@ const BC_BUILTIN = [
   { key: 'bc_199', name: '199 週里程碑', desc: '每天檢查 199 等的人，抵達當天與每滿 7 天發一張里程碑卡。固定每天檢查，星期設定無效。關閉後抵達卡也不發；200 登頂卡不受影響。', days: [], times: ['08:00'], run: bcRun199 },
   { key: 'bc_raid_mon', name: '週一突襲結算倒數', desc: '提醒週二 08:00 突襲次數歸零，附「看我的突襲進度」按鈕。', days: [1], times: ['09:00'], run: bcRunRaidMon },
   { key: 'bc_roster_tue', name: '週二名冊更新提醒', desc: '提醒大家更新角色等級，附「一次更新所有角色等級」與「重新報到」按鈕。', days: [2], times: ['09:00', '19:00'], run: bcRunRoster },
-  { key: 'bc_raid_night', name: '每晚突襲睡前提醒', desc: '提醒大家把今天打的突襲記上去，附「看我的突襲進度」按鈕。', days: [], times: ['23:00'], run: bcRunRaidNight }
+  { key: 'bc_raid_night', name: '每晚突襲睡前提醒', desc: '提醒大家把今天打的突襲記上去，附「看我的突襲進度」與「記突襲行程」按鈕。', days: [], times: ['23:00'], run: bcRunRaidNight }
 ];
 
 let BC_LIST = [];                 // 最近一次載入並排程的完整清單

@@ -750,7 +750,7 @@ function createPartyEmbed(partyData) {
       { name: '隊長', value: `<@${partyData.creatorId}>`, inline: true },
       { name: '日期', value: `${partyData.date}`, inline: true },
       { name: '時間', value: `${partyData.startTime}`, inline: true },
-      { name: '總人數', value: `${currentHeadCount} / ${partyData.maxCount} 人 ${isFull ? '🔴 (已滿員)' : '🟢 (招募中)'}`, inline: true }
+      { name: '總人數', value: `${currentHeadCount} / ${partyData.maxCount} 人 ${partyData.isClosed ? '🔒 (已關閉招募)' : (isFull ? '🔴 (已滿員)' : '🟢 (招募中)')}`, inline: true }
     );
 
   // 隊長設定的需求 Buff：已有的打勾、缺的留空格，一眼看出還缺什麼
@@ -827,12 +827,12 @@ function createMultiBetEmbed(betData) {
   const isExpired = Date.now() >= betData.deadline;
 
   const embed = new EmbedBuilder()
-    .setColor(betData.isPaused ? 0xE74C3C : (isExpired ? 0x95A5A6 : 0xE67E22))
+    .setColor(betData.isVoided ? 0x95A5A6 : (betData.isPaused ? 0xE74C3C : (isExpired ? 0x95A5A6 : 0xE67E22)))
     .setTitle(`🎲【社群競猜】${betData.title}`)
     .setDescription(
       `👑 **發起人**：<@${betData.creatorId}> | 🎁 **底池加碼**：\`${formatMeso(betData.seedMoney || 0)}\`\n` +
       `⏳ **截止時間**：<t:${Math.floor(betData.deadline / 1000)}:R> | 💰 **公開總彩池**：\`${formatMeso(totalPool)} 楓幣\`\n` +
-      `狀態：${betData.isPaused ? '⏸️ **暫停下注**' : (isExpired ? '🔴 **已截止**' : '🟢 **下注進行中**')}\n━━━━━━━━━━━━━━━━━━━━`
+      `狀態：${betData.isVoided ? '🗑️ **已廢除**（下注全部作廢，不用付錢）' : betData.isPaused ? '⏸️ **暫停下注**' : (isExpired ? '🔴 **已截止**' : '🟢 **下注進行中**')}\n━━━━━━━━━━━━━━━━━━━━`
     );
 
   // 直接把「誰下注多少」寫在面板上。只寫事實，不寫賠率或預估賺賠——
@@ -1022,8 +1022,7 @@ const commands = [
         { name: '📌 張貼公開的「報到登記面板」到本頻道', value: 'ADMIN_POST_REGISTER' },
         { name: '⚔️ 查看全體成員的突襲王進度', value: 'ADMIN_RAID_OVERVIEW' },
         { name: '🔎 張貼「暱稱補填」面板＋列出暱稱不對的人', value: 'ADMIN_POST_NICK_FIX' },
-        { name: '📢 管理自動廣播（查看／開關／改時間／新增／刪除）', value: 'ADMIN_BROADCASTS' },
-        { name: '🏅 預覽 199／200 卡（發到測試頻道，不通知任何人）', value: 'ADMIN_LV199_PREVIEW' }
+        { name: '📢 管理自動廣播（查看／開關／改時間／新增／刪除）', value: 'ADMIN_BROADCASTS' }
       )
     )
     .addUserOption(o => o.setName('對象成員').setDescription('代填名冊時選擇對象成員 (@成員)').setRequired(false))
@@ -1596,14 +1595,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return await interaction.editReply(`🔒 **一鍵標記完成！** 已成功為伺服器內 **${count}** 位尚未完成報到的成員添加【未認證】身分組！`);
         }
 
-        if (mode === 'ADMIN_LV199_PREVIEW') {
-          await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-          const images = await lvSendPreview(interaction.user.id);
-          return await interaction.editReply(images
-            ? `✅ 已把 ${images} 張示意卡發到 <#${LV_TEST_CHANNEL_ID}>。`
-            : `⚠️ 畫圖功能沒有啟用，只發了文字版到 <#${LV_TEST_CHANNEL_ID}>。原因請看主機紀錄的「LV199」。`);
-        }
-
         if (mode === 'ADMIN_BROADCASTS') {
           await interaction.deferReply({ flags: MessageFlags.Ephemeral });
           await initBroadcasts();       // 重新讀設定，面板看到的一定是最新的
@@ -2121,26 +2112,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const myRegs = (pData.members || []).filter(m => m.userId === interaction.user.id);
         if (!myRegs.length) return interaction.editReply('⚠️ 您尚未報名加入此隊伍，請先點擊「✋ 報名加入」！');
 
-        userChoiceMap.set(`buff_pId_${interaction.user.id}`, pId);
-        userChoiceMap.set(`buff_charIgn_${interaction.user.id}`, myRegs[0].ign);
-
-        const buffOptions = STANDARD_PARTY_BUFFS.map(b =>
-          new StringSelectMenuOptionBuilder().setLabel(`✨ ${b}`).setValue(b)
-        );
-
-        const rowSelect = new ActionRowBuilder().addComponents(
-          new StringSelectMenuBuilder()
-            .setCustomId(`party_member_buff_multiselect_${pId}`)
-            .setPlaceholder('🔽 點擊複選您可提供的隊伍 Buff （支援複選）')
-            .setMinValues(1)
-            .setMaxValues(STANDARD_PARTY_BUFFS.length)
-            .addOptions(buffOptions)
-        );
-
-        return await interaction.editReply({
-          content: `👉 **【隊伍 Buff 設定】請勾選角色【${myRegs[0].ign}】能提供的 Buff 技能：**`,
-          components: [rowSelect]
-        });
+        // 一個人可以報好幾隻，要先問是哪一隻，不然永遠只改得到第一隻
+        if (myRegs.length > 1) {
+          return await interaction.editReply({
+            content: '👉 **【隊伍 Buff 設定】要設定哪一隻角色？**',
+            components: [new ActionRowBuilder().addComponents(
+              new StringSelectMenuBuilder().setCustomId(`party_buff_char_${pId}`).setPlaceholder('🔽 選擇角色')
+                .addOptions(myRegs.slice(0, 25).map(m => new StringSelectMenuOptionBuilder()
+                  .setLabel(`${m.ign} (${m.job} Lv.${m.level})`.substring(0, 100)).setValue(m.ign.substring(0, 100))))
+            )]
+          });
+        }
+        return await interaction.editReply(partyBuffPickPayload(interaction.user.id, pId, myRegs[0].ign));
       }
 
       if (customId.startsWith('party_reg_custom_single_')) {
@@ -2150,7 +2133,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_ign').setLabel('1. 角色遊戲 ID (必填)').setStyle(TextInputStyle.Short).setRequired(true)),
           jobSelectLabel('c_job', '2. 職業 (必選)'),
           new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_lv').setLabel('3. 等級 (純數字)').setValue('120').setStyle(TextInputStyle.Short).setRequired(true)),
-          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_buffs').setLabel('5. 提供Buff與等級 (選填，如: 火滿、速20)').setPlaceholder('眼、速、火、祈禱、楓祝、煙霧彈、置換、極速').setStyle(TextInputStyle.Short).setRequired(false))
+          new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('c_buffs').setLabel('4. 提供Buff與等級 (選填，如: 火滿、速20)').setPlaceholder('眼、速、火、祈禱、楓祝、煙霧彈、置換、極速').setStyle(TextInputStyle.Short).setRequired(false))
         );
         return await interaction.showModal(modal);
       }
@@ -2473,12 +2456,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (isDelete) {
           if (!isSuperAdmin(interaction.user.id, interaction.memberPermissions)) return interaction.editReply('❌ 僅管理員可廢除賭局！');
           await db.collection('active_bets').doc(bId).delete();
+          // 面板留著當紀錄，但要標成已廢除、拿掉按鈕，不然看起來還能下注
+          await refreshBetMessage(bId, { ...d, isVoided: true }, interaction);
           return await interaction.editReply('🗑️ 賭局已廢除！');
         }
 
         const isAdmin = isSuperAdmin(interaction.user.id, interaction.memberPermissions);
         if (d.creatorId !== interaction.user.id && !isAdmin) return interaction.editReply('❌ 只有發起人或管理員可結算！');
-        if (Date.now() < d.deadline && !isAdmin) return interaction.editReply(`⏳ 尚未到達截止時間！請在 <t:${Math.floor(d.deadline / 1000)}:R> 後再進行結算。`);
+        if (Date.now() < d.deadline && !isAdmin) return interaction.editReply(`⏳ 尚未到達截止時間！截止是 <t:${Math.floor(d.deadline / 1000)}:R>，過了再來結算。`);
 
         const selectOptions = d.options.map((opt, i) => new StringSelectMenuOptionBuilder().setLabel(`🏆 勝方：${opt.name}`).setValue(`${i}`));
         return await interaction.editReply({
@@ -2812,6 +2797,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
           )
         );
         return await interaction.showModal(modal);
+      }
+
+      if (customId.startsWith('rot_mixok_')) {
+        await interaction.deferUpdate();
+        const [, sellStr, splitMode, rotId] = customId.match(/^rot_mixok_(\d+)_([a-z]+)_(.+)$/) || [];
+        if (!rotId) return await interaction.editReply({ content: '❌ 這顆按鈕看不懂，請重新按結算。', components: [] });
+        const ref = db.collection('map_rotations').doc(rotId);
+        const doc = await ref.get().catch(() => null);
+        if (!doc?.exists) return await interaction.editReply({ content: '❌ 這張排班表已經不存在了。', components: [] });
+        const rot = doc.data();
+        if (!rotCanSettle(rot, interaction)) {
+          return await interaction.editReply({ content: '❌ 只有開表的人、墊付人、收款人、管理員，或是收尾那一段的人可以結算。', components: [] });
+        }
+        if (rot.settled) return await interaction.editReply({ content: '💡 這張表已經結算過了，沒有重複結算。', components: [] });
+        return await rotSettle(interaction, ref, rotId, rot, Number(sellStr), splitMode);
       }
 
       if (customId.startsWith('rot_profit_')) {
@@ -3196,6 +3196,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (mapData.takerId !== interaction.user.id && mapData.creatorId !== interaction.user.id && !isSuperAdmin(interaction.user.id, interaction.memberPermissions)) {
           return interaction.editReply('❌ 您無權取消此預約！');
         }
+        if (!mapData.takerId) return interaction.editReply('💡 目前沒有人預約，不用取消。');
         await db.collection('map_shares').doc(mapId).update({ takerId: null });
         await refreshMapMessage(mapId, { ...mapData, takerId: null }, interaction);
         return await interaction.editReply('✅ 已成功取消預約！');
@@ -3532,6 +3533,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
       }
 
+      // 2. 隊員選好要設定哪一隻角色
+      if (customId.startsWith('party_buff_char_')) {
+        return await interaction.update(partyBuffPickPayload(interaction.user.id, customId.replace('party_buff_char_', ''), interaction.values[0]));
+      }
+
       // 2. 隊員複選隊伍 Buff
       if (customId.startsWith('party_member_buff_multiselect_')) {
         const pId = customId.replace('party_member_buff_multiselect_', '');
@@ -3702,15 +3708,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const pData = tr.live;
         await refreshPartyMessage(pId, pData, pData.members.length >= pData.maxCount, interaction);
 
+        const told = [], missed = [];
         for (const r of removed) {
           if (!r.userId || r.userId === interaction.user.id) continue;
           const u = await client.users.fetch(r.userId).catch(() => null);
-          if (u) {
-            await u.send(`📢 **【已被移出隊伍】** 您的角色【**${r.ign}**】已被隊長 <@${interaction.user.id}> 從 **【${pData.target}】** 移除。若有疑問請直接聯繫隊長。`).catch(() => {});
-          }
+          const sent = u && await u.send(`📢 **【已被移出隊伍】** 您的角色【**${r.ign}**】已被隊長 <@${interaction.user.id}> 從 **【${pData.target}】** 移除。若有疑問請直接聯繫隊長。`).catch(() => null);
+          (sent ? told : missed).push('`' + r.ign + '`');
         }
         return await interaction.editReply(removed.length
-          ? `🚫 已移除 ${removed.length} 位：${removed.map(r => '`' + r.ign + '`').join('、')}（已私訊通知）`
+          ? `🚫 已移除 ${removed.length} 位：${removed.map(r => '`' + r.ign + '`').join('、')}`
+            + (told.length ? `\n📨 已私訊通知：${told.join('、')}` : '')
+            + (missed.length ? `\n⚠️ 私訊沒送到：${missed.join('、')}（可能關閉了私訊），請自己說一聲` : '')
           : '⚠️ 沒有任何隊員被移除。');
       }
 
@@ -4517,7 +4525,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await ref.set(rot);
         cacheRot(ref.id, rot);
         return await interaction.followUp({
-          content: '✅ 排隊表開好了。**備註、團練、分攤方式**請用面板上的 ✏️ 修改內容 設定。',
+          content: '✅ 排隊表開好了。**備註、分攤方式**用面板上的 ✏️ 修改內容 設定；同一時段要多人一起打，按 🤝 團練 打開。',
           flags: MessageFlags.Ephemeral
         });
       }
@@ -4689,45 +4697,24 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const modeRaw = (interaction.fields.getTextInputValue('rot_split_mode') || '').trim();
         const splitMode = rotParseSplitMode(modeRaw, rot.splitMode || ROT_SPLIT_EVEN);
 
-        const net = (rot.buyPrice || 0) - sellPrice;
-
-        // 寫入一律走 rotClaimSettle：在 transaction 裡確認「還沒結算」才寫，
-        // 兩個人同時送出時只有一個會成功，另一個會被擋下，不會公開貼兩份結算。
-        const claim = async (patch) => {
-          try { return await rotClaimSettle(ref, patch); }
-          catch (e) {
-            if (e.message === 'SETTLED') { await interaction.editReply('💡 這張表已經結算過了（可能剛剛有人先按了），沒有重複結算。'); return null; }
-            if (e.message === 'GONE') { await interaction.editReply('❌ 這張排班表已經不存在了。'); return null; }
-            console.error('結算寫入失敗:', e);
-            await interaction.editReply('❌ 結算沒有成功，這次沒有更動任何內容，請再按一次結算。');
-            return null;
-          }
-        };
-
-        // 賣得比買得貴 → 問開表者要不要把賺的分給大家。
-        // 但「不分攤」本來就是賺賠都算墊付人的，再問一次只是多一步。
-        if (net < 0 && splitMode === ROT_SPLIT_NONE) {
-          const live = await claim({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: false });
-          if (!live) return;
-          return await rotPostSettlement(interaction, rotId, { ...live, sellPrice, splitMode, isClosed: true, settled: true }, false);
-        }
-        const merged = { ...rot, sellPrice, splitMode };
-        if (net < 0) {
-          if (!(await claim({ sellPrice, splitMode }))) return;
-          const row = new ActionRowBuilder().addComponents(
-            new ButtonBuilder().setCustomId(`rot_profit_share_${rotId}`).setLabel('💸 分給大家').setStyle(ButtonStyle.Success),
-            new ButtonBuilder().setCustomId(`rot_profit_keep_${rotId}`).setLabel('🙅 我自己留').setStyle(ButtonStyle.Secondary)
-          );
+        // 同一個人又付費又外援，多半是登記時按錯。結算後就鎖住不能改，所以要在結算前問。
+        // 「不分攤」沒有人要付錢，不用問。賣價與分攤方式放在按鈕代號裡，機器人重啟也不會遺失。
+        const mixed = splitMode === ROT_SPLIT_NONE ? [] : rotMixedUsers(rot);
+        if (mixed.length) {
           return await interaction.editReply({
-            content: `💹 這趟**轉手賺了 ${formatMeso(-net)}**（買 ${formatMeso(merged.buyPrice)}、賣 ${formatMeso(sellPrice)}）。\n`
-              + '要把賺的分給有打的人嗎？選完才會公開結算。',
-            components: [row]
+            content: ('⚠️ **還沒結算，請先確認**\n' + mixed.map(({ sup, paid }) =>
+              `‧ <@${sup.userId}> 同時有付費時段（\`${codeSafe(paid.ign)}\` ${fmtSlots(paid.slots)} 格）與外援時段（\`${codeSafe(sup.ign)}\` ${sup.slots} 格）`).join('\n')).slice(0, 1600)
+              + '\n\n**登記錯了**：用下面兩顆按鈕退掉錯的時段、重新登記，再回面板按一次結算（已經打完的時段，只有開表的人或管理員能退）。'
+              + '\n**沒有錯**：按「繼續結算」，付費的時段照算，外援的時段不收錢。',
+            // 排班時間過了之後，面板上就沒有取消與代登記，所以這裡一定要附上
+            components: [new ActionRowBuilder().addComponents(
+              new ButtonBuilder().setCustomId(`rot_db_${rotId}`).setLabel('❌ 取消時段').setStyle(ButtonStyle.Secondary),
+              new ButtonBuilder().setCustomId(`rot_proxy_${rotId}`).setLabel('👥 代登記').setStyle(ButtonStyle.Primary),
+              new ButtonBuilder().setCustomId(`rot_mixok_${sellPrice}_${splitMode}_${rotId}`).setLabel('✅ 沒有錯，繼續結算').setStyle(ButtonStyle.Danger)
+            )]
           });
         }
-
-        const liveFinal = await claim({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: true });
-        if (!liveFinal) return;
-        return await rotPostSettlement(interaction, rotId, { ...liveFinal, sellPrice, splitMode, isClosed: true, settled: true }, true);
+        return await rotSettle(interaction, ref, rotId, rot, sellPrice, splitMode);
       }
 
       if (customId === 'modal_del_search_ign') {
@@ -5145,6 +5132,22 @@ async function mutatePartyMembers(pId, mutate) {
   });
 }
 
+// 記住要設定哪一隻角色，並給出可複選的 Buff 選單
+function partyBuffPickPayload(uid, pId, ign) {
+  userChoiceMap.set(`buff_charIgn_${uid}`, ign);
+  return {
+    content: `👉 **【隊伍 Buff 設定】請勾選角色【${ign}】能提供的 Buff 技能：**`,
+    components: [new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(`party_member_buff_multiselect_${pId}`)
+        .setPlaceholder('🔽 點擊複選您可提供的隊伍 Buff （支援複選）')
+        .setMinValues(1)
+        .setMaxValues(STANDARD_PARTY_BUFFS.length)
+        .addOptions(STANDARD_PARTY_BUFFS.map(b => new StringSelectMenuOptionBuilder().setLabel(`✨ ${b}`).setValue(b)))
+    )]
+  };
+}
+
 function parseBuffInput(rawBuffs) {
   const buffs = {};
   if (!rawBuffs) return buffs;
@@ -5189,7 +5192,7 @@ async function refreshBetMessage(bId, betData, interaction = null) {
     const m = await ch.messages.fetch(betData.messageId);
     await m.edit({
       embeds: [createMultiBetEmbed(betData)],
-      components: createMultiBetComponents(bId, betData.options, betData.isSettled)
+      components: betData.isVoided ? [] : createMultiBetComponents(bId, betData.options, betData.isSettled)
     });
     return true;
   } catch (e) {
@@ -6397,6 +6400,17 @@ function rotSupporters(rot, nowMs = Date.now()) {
   return [...byUser.values()].sort((a, b) => b.slots - a.slots);
 }
 
+// 團練格除出來可能是小數，顯示時去掉多餘的零
+const fmtSlots = (x) => (Math.round(x * 100) / 100).toString();
+
+// 外援是逐格記的，同一個帳號可能一半算外援、一半算付費者，多半是該按 🆘 卻按了 ✋
+function rotMixedUsers(rot, nowMs = Date.now()) {
+  const paid = rotParticipants(rot, nowMs);
+  return rotSupporters(rot, nowMs)
+    .map(sup => ({ sup, paid: paid.find(p => p.userId === sup.userId) }))
+    .filter(x => x.paid);
+}
+
 // 產生接圖結算報告。shareProfit 只有在「賣價 > 買價」時才有意義。
 function buildRotationSettlement(rot, nowMs = Date.now(), shareProfit = true) {
   const parts = rotParticipants(rot, nowMs);
@@ -6444,7 +6458,6 @@ function buildRotationSettlement(rot, nowMs = Date.now(), shareProfit = true) {
   const totalSlots = parts.reduce((a, p) => a + p.slots, 0) || 1;
   // 下限 6 是「參與者」三個字的寬度，不留這個下限表頭會跟時段欄黏在一起
   const nameW = Math.min(14, Math.max(6, ...rowsWithAmt.map(r => dispWidth(r.ign))));
-  const fmtSlots = (x) => (Math.round(x * 100) / 100).toString();
   const byTime = rot.splitMode === ROT_SPLIT_TIME;
 
   let body = '\u001b[1;36m ' + padCell('參與者', nameW + 2) + padCell('時段', 13)
@@ -6512,22 +6525,10 @@ function buildRotationSettlement(rot, nowMs = Date.now(), shareProfit = true) {
     ? `\n🆘 **外援（不分攤）**：${sup.map(x => `<@${x.userId}>　\`${codeSafe(x.ign)}\`（${x.slots} 格）`).join('、')} —— 謝謝幫忙顧圖！`
     : '';
 
-  // 外援是逐格記的，所以同一個帳號可能一半算外援、一半算付費者。
-  // 多半是登記時走錯路（該按 🆘 卻按了 ✋），結算前一定要講出來。
-  const bothIds = sup.filter(s => rowsWithAmt.some(r => r.userId === s.userId));
-  const mixWarn = bothIds.length
-    ? '\n⚠️ **請先確認**：' + bothIds.map(s => {
-        const row = rowsWithAmt.find(r => r.userId === s.userId);
-        return `<@${s.userId}> 同時有付費時段（\`${codeSafe(row.ign)}\` ${fmtSlots(row.slots)} 格）`
-          + `與外援時段（\`${codeSafe(s.ign)}\` ${s.slots} 格）`;
-      }).join('；')
-      + '\n　　如果他整場都是外援，請把付費那幾格退掉、改用「🆘 我來顧圖」重登，再結算一次。'
-    : '';
-
   let desc = `${priceLine}\n分攤方式：**${rotSplitLabel(rot.splitMode)}**　‧　`
     + `${byTime ? `共 ${fmtSlots(totalSlots)} 格` : ''}${byTime ? ' ‧ ' : ''}${parts.length} 人\n`
     + `${earlyNote}${PANEL_DIV}\n${table}\n`
-    + `📐 **怎麼算出來的**\n${steps.map(x => `‧ ${x}`).join('\n')}\n${detail.join('\n')}${supLine}${mixWarn}\n\n${action}`;
+    + `📐 **怎麼算出來的**\n${steps.map(x => `‧ ${x}`).join('\n')}\n${detail.join('\n')}${supLine}\n\n${action}`;
   if (desc.length > 4000) desc = desc.slice(0, 3990) + '\n…（明細太長已截斷）';
 
   const embed = new EmbedBuilder()
@@ -6663,6 +6664,49 @@ async function rotClaimSettle(ref, patch) {
   // 寫進資料庫後也要更新快取，不然 2 分鐘內跳表單、判斷權限時還讀到「沒結算」的舊資料
   cacheRot(ref.id, { ...live, ...patch });
   return live;
+}
+
+// 結算收尾：寫入並公開貼出。表單送出與「沒有錯，繼續結算」兩條路共用。
+async function rotSettle(interaction, ref, rotId, rot, sellPrice, splitMode) {
+  const net = (rot.buyPrice || 0) - sellPrice;
+
+  // 寫入一律走 rotClaimSettle：在 transaction 裡確認「還沒結算」才寫，
+  // 兩個人同時送出時只有一個會成功，另一個會被擋下，不會公開貼兩份結算。
+  const claim = async (patch) => {
+    try { return await rotClaimSettle(ref, patch); }
+    catch (e) {
+      if (e.message === 'SETTLED') { await interaction.editReply({ content: '💡 這張表已經結算過了（可能剛剛有人先按了），沒有重複結算。', components: [] }); return null; }
+      if (e.message === 'GONE') { await interaction.editReply('❌ 這張排班表已經不存在了。'); return null; }
+      console.error('結算寫入失敗:', e);
+      await interaction.editReply('❌ 結算沒有成功，這次沒有更動任何內容，請再按一次結算。');
+      return null;
+    }
+  };
+
+  // 賣得比買得貴 → 問開表者要不要把賺的分給大家。
+  // 但「不分攤」本來就是賺賠都算墊付人的，再問一次只是多一步。
+  if (net < 0 && splitMode === ROT_SPLIT_NONE) {
+    const live = await claim({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: false });
+    if (!live) return;
+    return await rotPostSettlement(interaction, rotId, { ...live, sellPrice, splitMode, isClosed: true, settled: true }, false);
+  }
+  const merged = { ...rot, sellPrice, splitMode };
+  if (net < 0) {
+    if (!(await claim({ sellPrice, splitMode }))) return;
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`rot_profit_share_${rotId}`).setLabel('💸 分給大家').setStyle(ButtonStyle.Success),
+      new ButtonBuilder().setCustomId(`rot_profit_keep_${rotId}`).setLabel('🙅 我自己留').setStyle(ButtonStyle.Secondary)
+    );
+    return await interaction.editReply({
+      content: `💹 這趟**轉手賺了 ${formatMeso(-net)}**（買 ${formatMeso(merged.buyPrice)}、賣 ${formatMeso(sellPrice)}）。\n`
+        + '要把賺的分給有打的人嗎？選完才會公開結算。',
+      components: [row]
+    });
+  }
+
+  const liveFinal = await claim({ sellPrice, splitMode, isClosed: true, settled: true, shareProfit: true });
+  if (!liveFinal) return;
+  return await rotPostSettlement(interaction, rotId, { ...liveFinal, sellPrice, splitMode, isClosed: true, settled: true }, true);
 }
 
 // 公開貼出結算報告，並把排班面板一起更新成已結束
@@ -6831,7 +6875,6 @@ async function buildCharSelectRowForUser(targetUid, operatorId) {
 //       lv199_cards/<訊息id>_<userId> 記每張卡片，按鈕與重畫都靠它。
 // 發卡一律走頻道路徑（不走互動回覆），回覆卡住也不影響。
 const LV_CARDS = 'lv199_cards';
-const LV_TEST_CHANNEL_ID = '1540036941662126270';
 const LV_CLAIM_MS = 120000;       // 發卡佔位：避免排程、立即發送、部署重疊的兩個實例重複發
 const LV_PER_MESSAGE = 5;         // Discord 一則訊息最多 5 排按鈕
 
@@ -7537,25 +7580,6 @@ async function lvHandleExpModal(interaction) {
   invalidateProfile(uid);
   await interaction.editReply(`✅ 已記下 **${exp.toFixed(2)}%**，卡片更新中。`).catch(lvReplyFailed);
   await lvRefreshMessage(messageId, true).catch(e => console.error('LV199 重畫卡片失敗（經驗值已記下）：', e.message));
-}
-
-// 管理員預覽：示意資料發到私人測試頻道，不 @ 任何人、不寫資料、不帶按鈕
-async function lvSendPreview(userId) {
-  const channel = await client.channels.fetch(LV_TEST_CHANNEL_ID);
-  const base = { uid: userId, ign: '範例勇者', job: '主教' };
-  const batches = [
-    [{ ...base, kind: 'weekly', week: 0, day: 1, exp: null, delta: null },
-      { ...base, kind: 'weekly', week: 5, day: 36, exp: 62.35, delta: 8.4 },
-      { ...base, kind: 'weekly', week: 9, day: 64, exp: 97.8, delta: -1.25 }],
-    [{ ...base, kind: 'summit', days: 71, weeks: 10, cheers: 48, at: Date.now() }]
-  ];
-  let images = 0;
-  for (const cards of batches) {
-    const visuals = await lvVisuals(cards);
-    images += visuals.files.length;
-    await channel.send({ content: '🧪 預覽（示意資料，不會寫入）', ...visuals, allowedMentions: { parse: [] } });
-  }
-  return images;
 }
 
 // ===================== 自動廣播管理 =====================

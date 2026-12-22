@@ -988,6 +988,10 @@ const commands = [
     .setDescription('我的名片、報到登記、突襲進度、角色管理與成員名冊'),
 
   new SlashCommandBuilder()
+    .setName('突襲進度')
+    .setDescription('看自己本週的突襲次數、更新進度、記突襲行程（只有自己看得到）'),
+
+  new SlashCommandBuilder()
     .setName('賭局')
     .setDescription('發起社群競猜 - 題目與選項都自己寫'),
 
@@ -1443,6 +1447,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
           });
         }
         return await interaction.editReply(buildMyCardPayload(d));
+      }
+
+      // /突襲進度：跟名片裡的「⚔️ 突襲進度」是同一個面板，只是不用先開名片
+      if (commandName === '突襲進度') {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        const r = await fetchProfile(interaction.user.id);
+        if (!r.ok) return await interaction.editReply(DB_SLOW_MSG);
+        if (!r.data.mainIgn && !(r.data.subs || []).length) {
+          return await interaction.editReply({ embeds: [buildRegisterPanelEmbed()], components: buildRegisterPanelComponents() });
+        }
+        return await interaction.editReply(await raidPanel(interaction, r.data));
       }
 
       // 6. /揪團 (嚴格日期時間格式驗證)

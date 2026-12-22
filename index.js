@@ -2341,11 +2341,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
           if (m.userId !== interaction.user.id) notifiedUsers.add(m.userId);
         });
 
+        const missed = [];
         for (const uid of notifiedUsers) {
           const u = await client.users.fetch(uid).catch(() => null);
-          if (u) {
-            await u.send(`📢 **【揪團取消通知】** 您所報名由 <@${d.creatorId}> 發起的 **【${d.target}】** 揪團已被取消/刪除！`).catch(() => {});
-          }
+          const sent = u && await u.send(`📢 **【揪團取消通知】** 您所報名由 <@${d.creatorId}> 發起的 **【${d.target}】** 揪團已被取消/刪除！`).catch(() => null);
+          if (!sent) missed.push(`<@${uid}>`);
         }
 
         await db.collection('party_trainings').doc(pId).delete().catch(() => {});
@@ -2356,7 +2356,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
             if (m) await m.delete().catch(() => {});
           }
         }
-        return await interaction.editReply(`🗑️ 揪團【**${d.target}**】已徹底刪除，已自動向所有報名成員發送取消通知！`);
+        return await interaction.editReply(`🗑️ 揪團【**${d.target}**】已徹底刪除！`
+          + (notifiedUsers.size > missed.length ? `\n📨 已私訊通知 ${notifiedUsers.size - missed.length} 位報名成員。` : '')
+          + (missed.length ? `\n⚠️ 私訊沒送到：${missed.join('、')}（可能關閉了私訊），請自己說一聲。` : ''));
       }
 
       // 7. 賭局：點選項 → 跳表單填金額（唯一一條下注路徑）

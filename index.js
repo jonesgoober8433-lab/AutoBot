@@ -3664,16 +3664,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const members = pData.members;
         await refreshPartyMessage(pId, pData, members.length >= pData.maxCount, interaction);
 
+        let told = null;
         if (added.length) {
           const u = await client.users.fetch(uid).catch(() => null);
           if (u) {
             const list = added.map(c => `\`${c.ign}\`（${c.job} Lv.${c.level}）`).join('、');
-            await u.send(`📣 **【已被加入隊伍】** 隊長 <@${interaction.user.id}> 把你的 ${list} 加進了 **【${pData.target}】**（${pData.date} ${pData.startTime}），記得準時到！`).catch(() => {});
+            told = await u.send(`📣 **【已被加入隊伍】** 隊長 <@${interaction.user.id}> 把你的 ${list} 加進了 **【${pData.target}】**（${pData.date} ${pData.startTime}），記得準時到！`).catch(() => null);
           }
         }
 
         let msg = added.length
-          ? `✅ 已把 <@${uid}> 的 ${added.map(c => `\`${c.ign}\``).join('、')} 加進隊伍（已私訊通知本人）`
+          ? `✅ 已把 <@${uid}> 的 ${added.map(c => `\`${c.ign}\``).join('、')} 加進隊伍${told ? '（已私訊通知本人）' : '\n⚠️ 私訊沒送到（可能關閉了私訊），請自己說一聲'}`
           : '⚠️ 沒有任何角色被加入。';
         if (dup.length) msg += `\n• 已在隊上，略過：${dup.map(x => '`' + x + '`').join('、')}`;
         if (full) msg += `\n• 隊伍已達上限 ${pData.maxCount} 人，其餘未加入。`;
